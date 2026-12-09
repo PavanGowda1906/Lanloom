@@ -1,5 +1,5 @@
 #!/bin/bash
-# T-R3 / T-R4 live wrapper (PLAN.md M2R, MORNING_HANDOFF.md step 3). Run ONCE, as:
+# T-R3 / T-R4 live wrapper (PLAN.md M2R). Run ONCE, as:
 #
 #     sudo scripts/live-tr3-tr4.sh
 #

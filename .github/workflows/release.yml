@@ -1,0 +1,74 @@
+# Build Lanloom on every push to main and publish it as a GitHub Release with a DMG.
+# Builds are ad-hoc signed (no Apple Developer ID, not notarized): see README › Install › Option B.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15   # Apple Silicon runner: the app is built for arm64
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version && swift --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Test
+        run: |
+          cargo test --workspace --locked
+          scripts/clippy.sh
+
+      - name: Build app
+        env:
+          LANLOOM_VERSION: ${{ env.VERSION }}
+          LANLOOM_BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/make-app.sh
+
+      - name: Package DMG
+        run: |
+          set -eu
+          STAGE="$RUNNER_TEMP/dmg"
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          ditto build/Lanloom.app "$STAGE/Lanloom.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Lanloom $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "Lanloom-$VERSION.dmg"
+          # sanity: the packed app is intact and carries this version
+          MNT="$(hdiutil attach -nobrowse -readonly "Lanloom-$VERSION.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')"
+          codesign --verify --deep --strict "$MNT/Lanloom.app"
+          test "$(defaults read "$MNT/Lanloom.app/Contents/Info.plist" CFBundleShortVersionString)" = "$VERSION"
+          lipo -archs "$MNT/Lanloom.app/Contents/MacOS/Lanloom"
+          hdiutil detach "$MNT"
+          shasum -a 256 "Lanloom-$VERSION.dmg" | tee "Lanloom-$VERSION.dmg.sha256"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "Lanloom-$VERSION.dmg" "Lanloom-$VERSION.dmg.sha256" \
+            --target "$GITHUB_SHA" --title "Lanloom $VERSION" --generate-notes \
+            --notes "Ad-hoc signed build (not notarized). First open: right-click › Open, or \`xattr -dr com.apple.quarantine /Applications/Lanloom.app\`. See the README for setup."
