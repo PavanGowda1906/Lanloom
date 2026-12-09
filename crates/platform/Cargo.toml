@@ -1,0 +1,15 @@
+[package]
+name = "platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PlatformBackend trait and shared types (PLAN.md §2.3). No OS calls."
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true }
+serde.workspace = true
+
+[lints]
+workspace = true

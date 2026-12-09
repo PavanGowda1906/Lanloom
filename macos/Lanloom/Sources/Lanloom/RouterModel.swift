@@ -1,0 +1,247 @@
+// App state: holds the broker lease (heartbeat every 5 s), push-subscribed status, user actions.
+import AppKit
+import Foundation
+import ServiceManagement
+
+@MainActor
+final class RouterModel: ObservableObject {
+    nonisolated static let ctlPath = "/var/run/lanloom/ctl.sock"
+    nonisolated static let statusPath = "/var/run/lanloom/status.sock"
+
+    @Published var status: Status?
+    @Published var connected = false
+    @Published var lastError: String?
+    let notifier = Notifier()
+    let speed = SpeedTest()
+
+    func runSpeedTest() {
+        let via = (status?.uplink_installed ?? false) ? "phone" : "other"
+        let engine = status?.engine_placement ?? "dataplane"
+        speed.run(via: via, engine: engine) { [weak self] r in
+            let where_ = via == "phone" ? "over the phone (USB)" : "over the Mac's other connection"
+            self?.notifier.postNow(title: r.error == nil ? "Speed test \(where_)" : "Speed test failed", body: r.summary)
+        }
+    }
+
+    func setEngine(_ p: String) { send(.setEnginePlacement(p)) }
+    /// While a menu is open, status updates are held: a changed MenuBarExtra rebuilds its menu, and macOS closes an
+    /// open menu when that happens (the 2 s speed updates closed it before you could click).
+    private var menuOpen = false
+    private var heldStatus: Status?
+    private var menuObservers: [NSObjectProtocol] = []
+
+    private func watchMenus() {
+        let nc = NotificationCenter.default
+        menuObservers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.menuOpen = true }
+        })
+        menuObservers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.menuOpen = false
+                if let s = self.heldStatus { self.heldStatus = nil; self.status = s }
+            }
+        })
+    }
+
+    private func apply(_ s: Status) {
+        notifier.handle(s.notices ?? [])
+        if menuOpen { heldStatus = s } else { status = s }
+    }
+
+    private var control: IPCConnection?
+    /// On the IPC queue, not the main run loop: a main-thread Timer does not fire while a menu or alert is open.
+    private var heartbeat: DispatchSourceTimer?
+    private let io = DispatchQueue(label: "lanloom.ipc")
+
+    init() {
+        watchMenus()
+        connect()
+    }
+
+    func connect() {
+        io.async { [weak self] in
+            guard let c = IPCConnection(path: Self.ctlPath) else {
+                DispatchQueue.main.async { self?.connected = false; self?.lastError = "Broker not running (\(Self.ctlPath))" }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.connect() }
+                return
+            }
+            _ = c.call(.hello)
+            let lease = c.call(.acquireLease)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.control = c
+                self.connected = true
+                if case .error(_, let m) = lease { self.lastError = m } else { self.lastError = nil }
+                self.startHeartbeat()
+                self.subscribe()
+            }
+        }
+    }
+
+    private func startHeartbeat() {
+        heartbeat?.cancel()
+        guard let c = control else { return }
+        let t = DispatchSource.makeTimerSource(queue: io)
+        t.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
+        t.setEventHandler { _ = c.call(.heartbeat) }
+        t.resume()
+        heartbeat = t
+    }
+
+    private func subscribe() {
+        Thread.detachNewThread { [weak self] in
+            guard let sub = IPCConnection(path: Self.statusPath), sub.send(.subscribe) else { return }
+            while let r = sub.receive() {
+                switch r {
+                case .status(let s), .event(let s):
+                    DispatchQueue.main.async { self?.apply(s) }
+                default: continue
+                }
+            }
+            DispatchQueue.main.async {
+                self?.connected = false
+                self?.connect()
+            }
+        }
+    }
+
+    /// Send and hand the outcome back on the main thread (nil = success, else a message for the user).
+    func send(_ r: Request, done: @escaping @MainActor (String?) -> Void) {
+        guard let c = control else { done("Lanloom's background service is not running."); return }
+        io.async {
+            let resp = c.call(r)
+            DispatchQueue.main.async {
+                switch resp {
+                case .error(_, let m)?: done(m)
+                case nil: done("Lost the connection to Lanloom's background service.")
+                default: done(nil)
+                }
+            }
+        }
+    }
+
+    func send(_ r: Request) {
+        guard let c = control else { return }
+        io.async { [weak self] in
+            let resp = c.call(r)
+            DispatchQueue.main.async {
+                switch resp {
+                case .error(let code, let m)?: self?.lastError = "\(code): \(m)"
+                case nil: self?.connected = false
+                default: break
+                }
+            }
+        }
+    }
+
+    // MARK: Launch at Login (SMAppService.mainApp): after a reboot the app relaunches and re-acquires the lease,
+    // so routing resumes by itself.
+    @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            lastError = nil
+        } catch {
+            lastError = "Launch at Login: \(error.localizedDescription)"
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        if SMAppService.mainApp.status == .requiresApproval {
+            lastError = "Approve Lanloom in System Settings › General › Login Items"
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    var daemonStatus: String { DaemonCLI.describe(SMAppService.daemon(plistName: DaemonCLI.plistName).status) }
+
+    // MARK: Lid-closed mode needs an explicit confirmation (heat in a closed laptop, battery cutoff).
+    func requestLidMode(_ on: Bool) {
+        guard on else { send(.setLidMode(false)); return }
+        let p = status?.power
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = "Keep routing with the lid closed?"
+        var info = "The Mac will not sleep while the lid is closed. Keep it on a hard surface with airflow; a closed laptop runs hotter. Lanloom turns this off by itself on serious thermal pressure"
+        if let p {
+            let batt = p.battery_percent.map { "\($0)%" } ?? "no battery"
+            info += " or when the battery drops to \(p.cutoff_percent)% on battery power (now: \(batt)\(p.on_ac ? ", on AC" : "")"
+        }
+        info += ")."
+        if p?.thermal_critical == true { info += "\n\nThe Mac is already under serious thermal pressure: lid mode will not engage now." }
+        a.informativeText = info
+        a.addButton(withTitle: "Enable")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { send(.setLidMode(true)) }
+    }
+
+    func repairAll() { send(.repair("all")) }
+
+    // MARK: Hotspot devices
+
+    func setBlocked(_ d: DeviceView, _ blocked: Bool) { send(.setDeviceBlocked(mac: d.mac, blocked: blocked)) }
+
+    func rename(_ d: DeviceView) {
+        let a = NSAlert()
+        a.messageText = "Rename \(d.name)"
+        a.informativeText = d.announced_name.map { "It calls itself “\($0)”. Leave empty to use that name." } ?? "Leave empty to clear the name."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = d.custom_name ? d.name : ""
+        field.placeholderString = d.announced_name ?? "Device name"
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let v = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        send(.setDeviceName(mac: d.mac, name: v.isEmpty ? nil : v))
+    }
+
+    func copy(_ s: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+    }
+
+    var devices: [DeviceView] { status?.devices ?? [] }
+    var onlineDevices: Int { devices.filter(\.online).count }
+
+    var sharingOff: Bool { status?.faults.contains { $0.kind == "sharing_off" } ?? false }
+
+    var hooksMissing: Bool { status?.faults.contains { $0.kind == "firewall_hooks_missing" } ?? false }
+    var needsReselect: Bool { status?.faults.contains { $0.kind == "sharing_needs_reselect" } ?? false }
+
+    func confirmRestorePf() {
+        let a = NSAlert()
+        a.messageText = "Restore the stock pf ruleset?"
+        a.informativeText = "The current ruleset is saved to /var/db/lanloom/pf.asfound first, then /etc/pf.conf (the macOS default) is loaded. Use this when old tethering scripts replaced the ruleset and removed the com.apple hooks that Internet Sharing and Lanloom's NAT need."
+        a.addButton(withTitle: "Restore")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { send(.restoreStockFirewall(confirmed: true)) }
+    }
+
+    func openSharingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Close the menu-bar app only: the broker keeps routing (it does not depend on the app being open).
+    func quitKeepRouting() {
+        heartbeat?.cancel()
+        NSApp.terminate(nil)
+    }
+
+    /// Explicit stop: release the lease → the broker stops routing (NAT off, TetherSource disabled — never deleted —
+    /// so Internet Sharing stops; en11 back standalone so `ssh deb` keeps working) and stays stopped, even across a
+    /// reboot, until Lanloom is opened again.
+    func quit() {
+        heartbeat?.cancel()
+        if let c = control {
+            io.sync { _ = c.call(.releaseLease) }
+        }
+        NSApp.terminate(nil)
+    }
+}

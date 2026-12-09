@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Path 3 (admin-installed LaunchDaemon, PLAN.md §5.2) template; scripts/install.sh writes the same file when SMAppService refuses the self-signed daemon. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.lanloom.broker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/Lanloom/bin/lanloomd</string>
+        <string>--config</string>
+        <string>/Library/Application Support/Lanloom/config.toml</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/lanloomd.log</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/lanloomd.log</string>
+</dict>
+</plist>

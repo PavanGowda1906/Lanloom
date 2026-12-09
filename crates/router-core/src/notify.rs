@@ -1,0 +1,480 @@
+//! Which state changes are worth a notification (pure, debounced). Fed every status the broker publishes; produces
+//! a short queue the app shows. A USB blink (Holding) or a short drop never notifies; nothing notifies while routing
+//! is off; the first state after start is taken as given, not announced.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::faults::{Fault, RouterState};
+use crate::ipc::Status;
+
+/// A link or hotspot change must last this long before it is announced.
+pub const SETTLE: Duration = Duration::from_secs(5);
+/// After wake the phone re-enumerates on USB and Internet Sharing may restart: link/hotspot "down" notices wait this
+/// long, and are given only if the problem is still there then.
+pub const WAKE_QUIET: Duration = Duration::from_secs(60);
+/// Notices kept in the status (the app shows those it has not shown yet).
+pub const KEEP: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    PhoneDisconnected,
+    PhoneConnected,
+    TetheringOff,
+    HotspotDown,
+    HotspotUp,
+    NewDevice,
+    DeviceJoined,
+    DeviceLeft,
+    LidReverted,
+    DataWarning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// Increasing across broker restarts (wall-clock based), so the app can remember what it showed.
+    pub id: u64,
+    pub kind: NoticeKind,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Link {
+    Up,
+    Holding,
+    Absent,
+    TetheringOff,
+}
+
+fn link_of(s: &Status) -> Link {
+    match &s.phone {
+        Some(p) if p.holding => Link::Holding,
+        Some(_) => Link::Up,
+        None if s.faults.contains(&Fault::PhoneTetheringOff) => Link::TetheringOff,
+        None => Link::Absent,
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Notifier {
+    link: Option<(Link, Instant)>,
+    link_was_up: bool,
+    /// The last link notice was a "down" one (so the next Up is announced).
+    link_down_told: bool,
+    hotspot: Option<(bool, Instant)>,
+    hotspot_was_up_since: Option<Instant>,
+    hotspot_down_told: bool,
+    lid_faults: BTreeSet<String>,
+    /// Hotspot devices online at the last observation (mac → name); `None` until the first one (quiet start).
+    present: Option<std::collections::BTreeMap<String, String>>,
+    /// Device MACs ever seen on the hotspot (persisted by the caller).
+    pub seen: BTreeSet<String>,
+    seen_dirty: bool,
+    queue: VecDeque<Notice>,
+    next_id: u64,
+    /// Daily mobile-data warning threshold in bytes (0 = off) and the day it was last given.
+    data_warn_bytes: u64,
+    data_warned_day: Option<String>,
+    quiet_until: Option<Instant>,
+}
+
+impl Notifier {
+    /// `seen`: devices already known (from disk). An empty set on a first-ever run is filled silently.
+    pub fn new(seen: BTreeSet<String>) -> Self {
+        Self { seen, ..Default::default() }
+    }
+
+    /// The Mac just woke: hold link/hotspot "down" notices for `WAKE_QUIET`.
+    pub fn after_wake(&mut self, now: Instant) {
+        self.quiet_until = Some(now + WAKE_QUIET);
+    }
+
+    pub fn set_data_warning_mb(&mut self, mb: u64) {
+        self.data_warn_bytes = mb.saturating_mul(1_000_000);
+    }
+
+    pub fn notices(&self) -> Vec<Notice> {
+        self.queue.iter().cloned().collect()
+    }
+
+    /// New devices were added to `seen` since the last call.
+    pub fn take_seen_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.seen_dirty)
+    }
+
+    fn push(&mut self, unix_ms: u64, kind: NoticeKind, title: impl Into<String>, body: impl Into<String>) {
+        self.next_id = self.next_id.max(unix_ms.saturating_mul(1000)) + 1;
+        self.queue.push_back(Notice { id: self.next_id, kind, title: title.into(), body: body.into() });
+        while self.queue.len() > KEEP {
+            self.queue.pop_front();
+        }
+    }
+
+    /// Returns true when a notice was added.
+    pub fn observe(&mut self, s: &Status, now: Instant, unix_ms: u64) -> bool {
+        let before = self.queue.len();
+        let running = matches!(s.state, Some(RouterState::Running) | Some(RouterState::Degraded(_)));
+        if !running {
+            // Routing off (by the user): forget link/hotspot history so turning it back on is quiet.
+            self.link = None;
+            self.hotspot = None;
+            self.link_down_told = false;
+            self.hotspot_down_told = false;
+            self.hotspot_was_up_since = None;
+            self.present = None;
+            return false;
+        }
+
+        // ---- phone link
+        let l = link_of(s);
+        let since = match self.link {
+            Some((prev, t)) if prev == l => t,
+            _ => {
+                self.link = Some((l, now));
+                now
+            }
+        };
+        let waking = self.quiet_until.is_some_and(|t| now < t);
+        let settled = now.saturating_duration_since(since) >= SETTLE && !waking;
+        match l {
+            Link::Up => {
+                if self.link_down_told {
+                    self.push(unix_ms, NoticeKind::PhoneConnected, "Phone connected", "Internet through the USB cable is back.");
+                    self.link_down_told = false;
+                }
+                self.link_was_up = true;
+            }
+            Link::Holding => {}
+            Link::Absent if settled && self.link_was_up && !self.link_down_told => {
+                self.push(
+                    unix_ms,
+                    NoticeKind::PhoneDisconnected,
+                    "Phone disconnected",
+                    "The Mac is back on its own Wi-Fi; the hotspot stays on and reconnects when the phone is back.",
+                );
+                self.link_down_told = true;
+            }
+            Link::TetheringOff if settled && !self.link_down_told => {
+                self.push(
+                    unix_ms,
+                    NoticeKind::TetheringOff,
+                    "USB tethering is off on the phone",
+                    "Turn on USB tethering on the phone to share its internet.",
+                );
+                self.link_down_told = true;
+            }
+            _ => {}
+        }
+
+        // ---- hotspot (Internet Sharing's bridge)
+        let up = s.lan.as_ref().is_some_and(|x| x.bridge_present);
+        let hs_since = match self.hotspot {
+            Some((prev, t)) if prev == up => t,
+            _ => {
+                self.hotspot = Some((up, now));
+                now
+            }
+        };
+        if up {
+            self.hotspot_was_up_since.get_or_insert(hs_since);
+            if self.hotspot_down_told {
+                self.push(unix_ms, NoticeKind::HotspotUp, "Hotspot is back", "Devices can connect again.");
+                self.hotspot_down_told = false;
+            }
+        } else if !waking
+            && now.saturating_duration_since(hs_since) >= SETTLE
+            && self.hotspot_was_up_since.is_some_and(|t| hs_since.saturating_duration_since(t) >= SETTLE)
+            && !self.hotspot_down_told
+        {
+            self.push(
+                unix_ms,
+                NoticeKind::HotspotDown,
+                "Hotspot is off",
+                "Internet Sharing was switched off. Switch it on in System Settings › Sharing to bring the hotspot back.",
+            );
+            self.hotspot_down_told = true;
+            self.hotspot_was_up_since = None;
+        }
+
+        // ---- devices joining / leaving the hotspot (presence: ARP probes + traffic, see presence.rs)
+        // While the hotspot itself is down or the Mac just woke, devices vanish and come back together: that is
+        // the hotspot's story (told above), not each device's. Forget the baseline so the return is quiet too.
+        if !up || waking {
+            self.present = None;
+            for d in s.devices.iter().filter(|d| d.online) {
+                if self.seen.insert(d.mac.clone()) {
+                    self.seen_dirty = true;
+                }
+            }
+            return self.finish_lid_and_count(s, unix_ms, before);
+        }
+        let first_run = self.seen.is_empty();
+        let now_online: std::collections::BTreeMap<String, String> =
+            s.devices.iter().filter(|d| d.online).map(|d| (d.mac.clone(), d.name.clone())).collect();
+        let quiet = self.present.is_none(); // first look after start: these were already connected
+        let before_online = self.present.take().unwrap_or_default();
+        for d in s.devices.iter().filter(|d| d.online) {
+            let ip = d.ip.as_deref().map(|i| format!(" ({i})")).unwrap_or_default();
+            let new = self.seen.insert(d.mac.clone());
+            if new {
+                self.seen_dirty = true;
+            }
+            if quiet || first_run || before_online.contains_key(&d.mac) {
+                continue;
+            }
+            if new {
+                self.push(unix_ms, NoticeKind::NewDevice, "New device on the hotspot", format!("{}{ip} joined for the first time.", d.name));
+            } else {
+                self.push(unix_ms, NoticeKind::DeviceJoined, format!("{} connected", d.name), format!("{}{ip} joined the hotspot.", d.name));
+            }
+        }
+        if !quiet {
+            for (mac, name) in &before_online {
+                if !now_online.contains_key(mac) {
+                    self.push(unix_ms, NoticeKind::DeviceLeft, format!("{name} left"), format!("{name} disconnected from the hotspot."));
+                }
+            }
+        }
+        self.present = Some(now_online);
+
+        // ---- daily data warning (once per day)
+        if self.data_warn_bytes > 0
+            && let Some(t) = &s.traffic
+            && t.today_mobile_bytes >= self.data_warn_bytes
+            && let Some(today) = t.days.first().map(|d| d.date.clone())
+            && self.data_warned_day.as_deref() != Some(today.as_str())
+        {
+            let gb = |b: u64| b as f64 / 1e9;
+            self.push(
+                unix_ms,
+                NoticeKind::DataWarning,
+                "Daily data warning",
+                format!("{:.2} GB of mobile data used today (warning at {:.2} GB).", gb(t.today_mobile_bytes), gb(self.data_warn_bytes)),
+            );
+            self.data_warned_day = Some(today);
+        }
+
+        self.finish_lid_and_count(s, unix_ms, before)
+    }
+
+    /// Lid-closed-mode revert notices; returns whether any notice was added during this observation.
+    fn finish_lid_and_count(&mut self, s: &Status, unix_ms: u64, before: usize) -> bool {
+        // ---- lid-closed mode reverted
+        let lid: BTreeSet<String> = s
+            .faults
+            .iter()
+            .filter_map(|f| match f {
+                Fault::BatteryCutoff => Some("battery".to_string()),
+                Fault::ThermalRevert => Some("thermal".to_string()),
+                _ => None,
+            })
+            .collect();
+        for f in lid.difference(&self.lid_faults).cloned().collect::<Vec<_>>() {
+            let why = if f == "battery" { "the battery is low" } else { "the Mac is too hot" };
+            self.push(unix_ms, NoticeKind::LidReverted, "Lid-Closed Mode turned off", format!("Turned off because {why}. The Mac will sleep when the lid closes."));
+        }
+        self.lid_faults = lid;
+
+        self.queue.len() != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{DeviceView, LanView, PhoneStatus};
+
+    fn st(phone: Option<bool>, faults: Vec<Fault>, bridge: bool) -> Status {
+        Status {
+            state: Some(if faults.iter().any(|f| !f.is_informational()) { RouterState::Degraded(faults.clone()) } else { RouterState::Running }),
+            faults,
+            phone: phone.map(|holding| PhoneStatus { ifname: "feth0".into(), addr: "10.136.188.36/24".into(), gateway: "10.136.188.61".into(), holding }),
+            lan: Some(LanView { bridge_present: bridge, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+    const UP: Option<bool> = Some(false);
+    const HOLD: Option<bool> = Some(true);
+
+    fn run(n: &mut Notifier, t0: Instant, secs: u64, s: &Status) -> Vec<NoticeKind> {
+        let before = n.notices().len();
+        n.observe(s, t0 + Duration::from_secs(secs), 1_000 + secs);
+        n.notices()[before..].iter().map(|x| x.kind).collect()
+    }
+
+    #[test]
+    fn blinks_are_quiet_real_disconnects_are_announced_once() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        assert!(run(&mut n, t, 0, &st(UP, vec![], true)).is_empty(), "start is not announced");
+        // USB blink: Holding for 3 s then Up
+        assert!(run(&mut n, t, 10, &st(HOLD, vec![Fault::PhoneLinkHolding], true)).is_empty());
+        assert!(run(&mut n, t, 13, &st(UP, vec![], true)).is_empty());
+        // unplugged: Absent; announced only after it settles, once
+        assert!(run(&mut n, t, 20, &st(None, vec![Fault::PhoneAbsent], true)).is_empty());
+        assert_eq!(run(&mut n, t, 26, &st(None, vec![Fault::PhoneAbsent], true)), vec![NoticeKind::PhoneDisconnected]);
+        assert!(run(&mut n, t, 40, &st(None, vec![Fault::PhoneAbsent], true)).is_empty(), "once");
+        assert_eq!(run(&mut n, t, 50, &st(UP, vec![], true)), vec![NoticeKind::PhoneConnected]);
+        assert!(run(&mut n, t, 51, &st(UP, vec![], true)).is_empty());
+    }
+
+    #[test]
+    fn tethering_off_and_phone_never_seen() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        run(&mut n, t, 0, &st(None, vec![Fault::PhoneAbsent], true));
+        assert!(run(&mut n, t, 30, &st(None, vec![Fault::PhoneAbsent], true)).is_empty(), "never up: no nagging");
+        run(&mut n, t, 31, &st(None, vec![Fault::PhoneTetheringOff], true));
+        assert_eq!(run(&mut n, t, 37, &st(None, vec![Fault::PhoneTetheringOff], true)), vec![NoticeKind::TetheringOff]);
+        assert_eq!(run(&mut n, t, 40, &st(UP, vec![], true)), vec![NoticeKind::PhoneConnected]);
+    }
+
+    #[test]
+    fn hotspot_down_and_back() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        run(&mut n, t, 0, &st(UP, vec![], true));
+        run(&mut n, t, 10, &st(UP, vec![Fault::SharingOff], false));
+        assert_eq!(run(&mut n, t, 16, &st(UP, vec![Fault::SharingOff], false)), vec![NoticeKind::HotspotDown]);
+        assert_eq!(run(&mut n, t, 30, &st(UP, vec![], true)), vec![NoticeKind::HotspotUp]);
+        // a brief flap (< 5 s) is quiet
+        run(&mut n, t, 60, &st(UP, vec![Fault::SharingOff], false));
+        assert!(run(&mut n, t, 62, &st(UP, vec![], true)).is_empty());
+    }
+
+    #[test]
+    fn routing_off_is_silent_and_resets() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        run(&mut n, t, 0, &st(UP, vec![], true));
+        let off = Status { state: Some(RouterState::Off), ..Default::default() };
+        assert!(run(&mut n, t, 10, &off).is_empty());
+        assert!(run(&mut n, t, 100, &off).is_empty());
+    }
+
+    #[test]
+    fn new_devices_and_first_run_and_lid() {
+        let dev = |mac: &str| DeviceView { mac: mac.into(), name: "Moto".into(), ip: Some("192.168.2.16".into()), online: true, ..Default::default() };
+        let mut n = Notifier::new(BTreeSet::new());
+        let t = Instant::now();
+        let mut s = st(UP, vec![], true);
+        s.devices = vec![dev("aa:aa:aa:aa:aa:01")];
+        assert!(run(&mut n, t, 0, &s).is_empty(), "first-ever run learns silently");
+        assert!(n.take_seen_dirty());
+        s.devices.push(dev("aa:aa:aa:aa:aa:02"));
+        let k = run(&mut n, t, 1, &s);
+        assert_eq!(k, vec![NoticeKind::NewDevice]);
+        assert_eq!(n.notices().last().unwrap().body, "Moto (192.168.2.16) joined for the first time.");
+        assert!(run(&mut n, t, 2, &s).is_empty());
+        let mut s2 = st(UP, vec![Fault::BatteryCutoff], true);
+        s2.devices = s.devices.clone();
+        assert_eq!(run(&mut n, t, 3, &s2), vec![NoticeKind::LidReverted]);
+        assert!(run(&mut n, t, 4, &s2).is_empty());
+        let ids: Vec<u64> = n.notices().iter().map(|x| x.id).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids increase");
+    }
+
+    #[test]
+    fn known_devices_joining_and_leaving_are_announced_but_not_at_start() {
+        let dev = |mac: &str, name: &str, online: bool| DeviceView { mac: mac.into(), name: name.into(), ip: Some("192.168.2.19".into()), online, ..Default::default() };
+        let mut n = Notifier::new(BTreeSet::from(["a".to_string(), "b".to_string()]));
+        let t = Instant::now();
+        let mut s = st(UP, vec![], true);
+        s.devices = vec![dev("a", "Realme", true)];
+        assert!(run(&mut n, t, 0, &s).is_empty(), "already connected at start: quiet");
+        s.devices = vec![dev("a", "Realme", true), dev("b", "iPhone", true)];
+        assert_eq!(run(&mut n, t, 1, &s), vec![NoticeKind::DeviceJoined]);
+        assert_eq!(n.notices().last().unwrap().title, "iPhone connected");
+        s.devices = vec![dev("a", "Realme", false), dev("b", "iPhone", true)];
+        assert_eq!(run(&mut n, t, 2, &s), vec![NoticeKind::DeviceLeft]);
+        assert_eq!(n.notices().last().unwrap().title, "Realme left");
+        s.devices = vec![dev("b", "iPhone", true)]; // gone from the list entirely: nothing more to say
+        assert!(run(&mut n, t, 3, &s).is_empty());
+        s.devices = vec![];
+        assert_eq!(run(&mut n, t, 4, &s), vec![NoticeKind::DeviceLeft]);
+        let off = Status { state: Some(RouterState::Off), ..Default::default() };
+        run(&mut n, t, 5, &off);
+        s.devices = vec![dev("b", "iPhone", true)];
+        assert!(run(&mut n, t, 6, &s).is_empty(), "after routing is switched back on: quiet again");
+    }
+
+    #[test]
+    fn sharing_restart_or_wake_is_not_a_flood_of_device_notices() {
+        let dev = |mac: &str| DeviceView { mac: mac.into(), name: mac.into(), online: true, ..Default::default() };
+        let mut n = Notifier::new(BTreeSet::from(["a".to_string(), "b".to_string()]));
+        let t = Instant::now();
+        let mut s = st(UP, vec![], true);
+        s.devices = vec![dev("a"), dev("b")];
+        run(&mut n, t, 0, &s);
+        // Sharing restarts (Hotspot Settings Apply): bridge gone, devices gone, then all back
+        let down = st(UP, vec![Fault::SharingOff], false);
+        let k = run(&mut n, t, 10, &down);
+        assert!(!k.contains(&NoticeKind::DeviceLeft), "{k:?}");
+        let k = run(&mut n, t, 12, &s);
+        assert!(!k.contains(&NoticeKind::DeviceJoined), "{k:?}");
+        // wake: list empty then back, inside the quiet window
+        n.after_wake(t + Duration::from_secs(100));
+        let mut empty = s.clone();
+        empty.devices.clear();
+        assert!(run(&mut n, t, 100, &empty).is_empty());
+        assert!(run(&mut n, t, 130, &s).is_empty());
+        // after the window, a real leave is told again
+        run(&mut n, t, 200, &s);
+        let mut one = s.clone();
+        one.devices = vec![dev("a")];
+        assert_eq!(run(&mut n, t, 210, &one), vec![NoticeKind::DeviceLeft]);
+    }
+
+    #[test]
+    fn wake_reconnect_is_quiet_but_a_real_outage_after_wake_is_still_told() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        run(&mut n, t, 0, &st(UP, vec![], true));
+        // wake: the phone is gone for 20 s while USB re-enumerates, then back — no notices
+        n.after_wake(t + Duration::from_secs(100));
+        run(&mut n, t, 100, &st(None, vec![Fault::PhoneAbsent], false));
+        assert!(run(&mut n, t, 115, &st(None, vec![Fault::PhoneAbsent], false)).is_empty());
+        assert!(run(&mut n, t, 120, &st(UP, vec![], true)).is_empty(), "back within the quiet window");
+        // next wake: the phone does not come back — told once the window ends
+        n.after_wake(t + Duration::from_secs(300));
+        run(&mut n, t, 300, &st(None, vec![Fault::PhoneAbsent], true));
+        assert!(run(&mut n, t, 340, &st(None, vec![Fault::PhoneAbsent], true)).is_empty());
+        assert_eq!(run(&mut n, t, 361, &st(None, vec![Fault::PhoneAbsent], true)), vec![NoticeKind::PhoneDisconnected]);
+    }
+
+    #[test]
+    fn data_warning_once_per_day() {
+        use crate::ipc::{DayView, TrafficView};
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        n.set_data_warning_mb(1000);
+        let t = Instant::now();
+        let with = |bytes: u64, day: &str| {
+            let mut s = st(UP, vec![], true);
+            s.traffic = Some(TrafficView { today_mobile_bytes: bytes, days: vec![DayView { date: day.into(), ..Default::default() }], ..Default::default() });
+            s
+        };
+        assert!(run(&mut n, t, 0, &with(900_000_000, "2026-12-08")).is_empty());
+        assert_eq!(run(&mut n, t, 1, &with(1_000_000_001, "2026-12-08")), vec![NoticeKind::DataWarning]);
+        assert!(run(&mut n, t, 2, &with(2_000_000_000, "2026-12-08")).is_empty(), "once a day");
+        assert_eq!(run(&mut n, t, 3, &with(1_500_000_000, "2026-12-09")), vec![NoticeKind::DataWarning]);
+        n.set_data_warning_mb(0);
+        assert!(run(&mut n, t, 4, &with(9_000_000_000, "2026-12-10")).is_empty(), "off");
+    }
+
+    #[test]
+    fn queue_is_bounded() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        for i in 0..60u64 {
+            let mut s = st(UP, vec![], true);
+            s.devices = vec![DeviceView { mac: format!("m{i}"), online: true, ..Default::default() }];
+            run(&mut n, t, i, &s);
+        }
+        assert_eq!(n.notices().len(), KEEP);
+    }
+}

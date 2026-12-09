@@ -1,0 +1,56 @@
+//! User-visible state and typed `Degraded` reasons (PLAN.md §4.3).
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum Fault {
+    PhoneAbsent,
+    /// Phone present but USB tethering off (`mtp,adb`): v1 has no relay fallback (§7 Q2).
+    PhoneTetheringOff,
+    /// USB blink in progress (≤ hold grace). Informational.
+    PhoneLinkHolding,
+    PhoneLinkError(String),
+    CarrierMissing,
+    SharingOff,
+    SharingNeedsReselect,
+    MemberMissing(String),
+    AliasMissing,
+    DnsPortBusy(u32),
+    FirewallTampered,
+    /// pf `com.apple/*` hooks missing: LAN blocked until the user confirms a stock restore (§7 Q3).
+    FirewallHooksMissing,
+    BatteryCutoff,
+    ThermalRevert,
+    /// A full-tunnel VPN owns the primary route; our uplink yields (T-R11). Informational.
+    VpnActive,
+    BackendError(String),
+}
+
+impl Fault {
+    /// Informational faults don't make the router `Degraded` on their own.
+    pub fn is_informational(&self) -> bool {
+        matches!(self, Fault::PhoneLinkHolding | Fault::VpnActive)
+    }
+    /// Needs a user action button rather than auto-repair.
+    pub fn needs_user(&self) -> bool {
+        matches!(
+            self,
+            Fault::PhoneTetheringOff
+                | Fault::SharingOff
+                | Fault::SharingNeedsReselect
+                | Fault::FirewallHooksMissing
+                | Fault::DnsPortBusy(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "faults", rename_all = "snake_case")]
+pub enum RouterState {
+    Off,
+    Starting,
+    Running,
+    Degraded(Vec<Fault>),
+    Stopping,
+}

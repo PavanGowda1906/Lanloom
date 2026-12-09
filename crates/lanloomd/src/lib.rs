@@ -1,0 +1,159 @@
+//! lanloomd library: everything testable without root (core loop, IPC server, fd passing, authorization).
+
+//! Unix only (the Windows broker is a single service process, PLAN.md §2.4 / M10).
+#![cfg(unix)]
+
+pub mod auth;
+pub mod core;
+pub mod dpctl;
+pub mod fdpass;
+pub mod server;
+
+/// `lanloomd --verify-power` (every 10 min via `dev.lanloom.verify-power`): lid-closed mode sets `disablesleep`, which
+/// survives a broker crash. Revert it only when *we* set it (the journal exists) and the broker is gone; otherwise
+/// never touch the user's power settings.
+pub fn should_revert_power(lid_journal_exists: bool, broker_alive: bool) -> bool {
+    lid_journal_exists && !broker_alive
+}
+
+/// One human line for `lanloomd --status` (scripts poll it; no root needed: status.sock is read-only for all).
+pub fn status_line(s: &router_core::ipc::Status) -> String {
+    use router_core::faults::RouterState;
+    let state = match &s.state {
+        Some(RouterState::Off) | None => "off",
+        Some(RouterState::Starting) => "starting",
+        Some(RouterState::Running) => "running",
+        Some(RouterState::Degraded(_)) => "degraded",
+        Some(RouterState::Stopping) => "stopping",
+    };
+    let phone = match &s.phone {
+        Some(p) if p.holding => format!("{} holding", p.ifname),
+        Some(p) => format!("{} {} gw {}", p.ifname, p.addr, p.gateway),
+        None => "-".into(),
+    };
+    let lan = match &s.lan {
+        Some(l) if l.bridge_present => {
+            let wired: Vec<String> =
+                l.wired
+                    .iter()
+                    .map(|w| {
+                        let st = if !w.present { "unplugged" } else if w.bridged { "bridged" } else { "standalone" };
+                        format!("{}:{st}", w.ifname)
+                    })
+                    .collect();
+            format!("bridge up, ap {}, {}", if l.ap_active { "on" } else { "off" }, wired.join(" "))
+        }
+        Some(_) => "sharing off".into(),
+        None => "-".into(),
+    };
+    let faults: Vec<String> = s.faults.iter().map(|f| format!("{f:?}")).collect();
+    format!(
+        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} nat={} dns={} lan=[{lan}] devices={}/{} blocked={} lid={} faults=[{}]",
+        if s.enabled { "on" } else { "off" },
+        if s.lease_held { "held" } else { "none" },
+        if s.uplink_installed { "phone" } else { "as-before" },
+        if s.firewall_applied { "on" } else { "off" },
+        if s.dns_running { "on" } else { "off" },
+        s.devices.iter().filter(|d| d.online).count(),
+        s.devices.len(),
+        s.devices.iter().filter(|d| d.blocked).count(),
+        if s.lid_mode { "on" } else { "off" },
+        faults.join(", ")
+    )
+}
+
+/// One `GetStatus` round trip on the status socket.
+pub fn fetch_status(status_socket: &str) -> std::io::Result<router_core::ipc::Status> {
+    use router_core::ipc::{Decoder, Request, Response, encode};
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(status_socket)?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    s.write_all(&encode(&Request::GetStatus).map_err(std::io::Error::other)?)?;
+    let mut d = Decoder::default();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            return Err(std::io::Error::other("broker closed the connection"));
+        }
+        d.feed(&buf[..n]);
+        match d.next_msg::<Response>().map_err(std::io::Error::other)? {
+            Some(Response::Status(st)) | Some(Response::Event(st)) => return Ok(st),
+            Some(Response::Error { message, .. }) => return Err(std::io::Error::other(message)),
+            Some(_) | None => continue,
+        }
+    }
+}
+
+/// Today's date in local time, `YYYY-MM-DD` (data-usage days follow the user's clock).
+pub fn local_date() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
+    // SAFETY: localtime_r writes into our zeroed tm.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return "1970-01-01".into();
+    }
+    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+}
+
+/// The broker is alive if its status socket accepts a connection.
+pub fn broker_alive(status_socket: &str) -> bool {
+    std::os::unix::net::UnixStream::connect(status_socket).is_ok()
+}
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// Bind a Unix socket path (removing a stale file first) with the given mode and owner.
+pub fn bind_socket(path: &str, mode: u32, owner_uid: Option<u32>) -> std::io::Result<tokio::net::UnixListener> {
+    if let Some(dir) = Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let l = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    if let Some(uid) = owner_uid {
+        let c = std::ffi::CString::new(path).map_err(std::io::Error::other)?;
+        // SAFETY: chown(2) on a path we just created.
+        if unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_power_only_reverts_our_journaled_setting_when_the_broker_is_gone() {
+        assert!(should_revert_power(true, false));
+        assert!(!should_revert_power(true, true), "broker running: lid mode is intended");
+        assert!(!should_revert_power(false, false), "not ours: never touch disablesleep");
+        assert!(!should_revert_power(false, true));
+        assert!(!broker_alive("/nonexistent/lanloom/status.sock"));
+    }
+
+    #[test]
+    fn status_line_is_one_readable_line() {
+        let s = router_core::ipc::Status {
+            state: Some(router_core::faults::RouterState::Degraded(vec![router_core::faults::Fault::SharingOff])),
+            faults: vec![router_core::faults::Fault::SharingOff],
+            enabled: true,
+            lease_held: true,
+            phone: Some(router_core::ipc::PhoneStatus {
+                ifname: "feth0".into(),
+                addr: "10.136.188.36/24".into(),
+                gateway: "10.136.188.61".into(),
+                holding: false,
+            }),
+            uplink_installed: true,
+            ..Default::default()
+        };
+        let l = status_line(&s);
+        assert!(!l.contains('\n'));
+        assert!(l.starts_with("state=degraded routing=on lease=held phone=[feth0 10.136.188.36/24 gw 10.136.188.61] mac_uplink=phone"), "{l}");
+        assert!(l.contains("faults=[SharingOff]"));
+    }
+}

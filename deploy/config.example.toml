@@ -1,0 +1,52 @@
+# lanloom config (all keys optional; defaults = this Mac per PLAN.md). Generated from Config::default().
+
+[phone]
+usb_serial = ""   # empty = automatic: the phone with USB tethering on; or pin one serial
+engine_placement = "dataplane"   # T-R0 passed (nobody can open the RNDIS interfaces); "broker" = run it in the root broker
+hold_grace_secs = 30
+gateway_verify_timeout_ms = 500
+never_use = []  # USB serials Lanloom must never open, e.g. ["OTHERPHONESERIAL"]
+
+[dns]
+upstreams = ["1.1.1.1", "9.9.9.9"]  # §7 Q1: fixed resolvers out feth0 …
+phone_dns_fallback = true           # … with the phone's DHCP DNS as fallback
+listen = "192.168.2.1"
+port = 53
+fallback_port = 5354
+local_domain = "lan"
+local_records = []   # extra name.lan entries; also set in the app (Settings › Local names)
+cache_entries = 2048
+
+[lan]
+bridge = ""   # empty = automatic: Internet Sharing's live bridge (bridge100, …) and its subnet
+primary_cidr = ["192.168.2.1", 24]
+extra_nat_cidrs = []
+# "Own network" wired ports (devices with fixed addresses behind a port, e.g. a server) are set in the app:
+# Settings › Wired ports. Ports selected in Internet Sharing need nothing here. Example of the file form:
+# wired = [{ ifname = "en11", service_name = "Portncs 100Mbps", standalone_addr = ["0.0.0.0", 0], mode = "keep_addr_while_bridged" }]
+wired = []
+
+[carrier]
+service_name = "TetherSource"
+ifname = "lo0"
+addr = ["172.20.42.42", 32]
+
+[loop_guard]
+# The phone's per-SSID Wi-Fi MAC for Lanloom's hotspot (phone: Wi-Fi › network details). Empty = no guard.
+phone_wifi_macs = []
+
+[power]
+lid_cutoff_percent = 20
+
+[ipc]
+ctl_socket = "/var/run/lanloom/ctl.sock"
+status_socket = "/var/run/lanloom/status.sock"
+state_dir = "/var/db/lanloom"
+client_requirement = 'identifier "dev.lanloom.app"'   # T1.6 replaces this with the pinned leaf-hash requirement
+require_signature = true
+bootpd_leases = "/var/db/dhcpd_leases"
+
+[dataplane]
+binary = ""              # empty = next to lanloomd
+drop_privileges = true
+sandbox = false          # enable after M5 verification

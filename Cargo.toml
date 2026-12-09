@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/platform",
+    "crates/router-core",
+    "crates/net-services",
+    "crates/backend-macos",
+    "crates/backend-fake",
+    "crates/backend-linux",
+    "crates/backend-windows",
+    "crates/lanloomd",
+    "crates/lanloom-dataplane",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[workspace.dependencies]
+platform = { path = "crates/platform" }
+router-core = { path = "crates/router-core" }
+net-services = { path = "crates/net-services" }
+backend-fake = { path = "crates/backend-fake" }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
+libc = "0.2"
+futures-core = "0.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+panic = "unwind"
