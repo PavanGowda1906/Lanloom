@@ -507,6 +507,10 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn set_internet_sharing(&self, _on: bool, _ports: &[String]) -> impl Future<Output = Result<HotspotApplied>> + Send {
         async { Err(BackendError::Unsupported("Internet Sharing control")) }
     }
+    /// Internet Sharing's own on/off switch (`None` = not readable here).
+    fn internet_sharing_on(&self) -> Option<bool> {
+        None
+    }
     /// The Mac's Wi-Fi as a client with an IPv4 address (not while it is the hotspot's access point).
     fn wifi_uplink(&self) -> Option<WifiUplink> {
         None

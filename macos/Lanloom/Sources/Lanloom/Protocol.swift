@@ -345,6 +345,9 @@ struct Status: Decodable, Hashable {
     let airdrop_paused: Bool?
     let active_source: String?
     let sharing_ports: [SharingPort]?
+    let sharing_on: Bool?
+    let sharing_applying: Bool?
+    let sharing_error: String?
 
     var title: String {
         switch state?.state ?? "off" {

@@ -660,6 +660,10 @@ impl PlatformBackend for MacBackend {
         Ok(HotspotApplied { restarted: true, back_up })
     }
 
+    fn internet_sharing_on(&self) -> Option<bool> {
+        self.dynamic_store.then(hotspot::sharing_enabled)
+    }
+
     fn wifi_uplink(&self) -> Option<WifiUplink> {
         if !self.dynamic_store {
             return None;
@@ -758,7 +762,19 @@ impl PlatformBackend for MacBackend {
         if !self.dynamic_store {
             return Ok(None); // unit tests: never read live system state
         }
-        Ok(hotspot::read().map(|h| HotspotSettings {
+        let h = hotspot::read();
+        if h.is_none() {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let file = "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist";
+                tracing::warn!(
+                    "hotspot settings unreadable (SCError {}; file readable by this process: {:?})",
+                    hotspot::last_sc_error(),
+                    std::fs::read(file).map(|b| b.len()).map_err(|e| e.to_string())
+                );
+            }
+        }
+        Ok(h.map(|h| HotspotSettings {
             ssid: h.ssid,
             channel: h.channel,
             security: h.security,

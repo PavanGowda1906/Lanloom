@@ -768,6 +768,13 @@ async fn internet_sharing_switch_validates_ports_and_reports_them() {
     // hotspot off, Ethernet only
     let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en11".into()] }).await;
     assert_eq!(code(&r), None, "{r:?}");
+    // applied in the background: status says so at once, a second change waits its turn
+    assert!(core.status().sharing_applying);
+    let r = core.handle(1, Request::SetSharing { enabled: false, ports: vec![] }).await;
+    assert_eq!(code(&r), Some(ErrorCode::BadRequest));
+    core.finish_sharing().await;
+    assert!(!core.status().sharing_applying);
+    assert_eq!(core.status().sharing_error, None);
     assert!(b.calls().contains(&"set_internet_sharing(true, en11)".to_string()));
     let st = core.status();
     assert!(st.sharing_ports.iter().any(|p| p.ifname == "en11" && p.shared));
@@ -775,5 +782,7 @@ async fn internet_sharing_switch_validates_ports_and_reports_them() {
     // everything off
     let r = core.handle(1, Request::SetSharing { enabled: false, ports: vec![] }).await;
     assert_eq!(code(&r), None);
+    core.finish_sharing().await;
+    assert_eq!(core.status().sharing_on, Some(false));
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -599,7 +599,8 @@ struct SharingMenu: View {
 
     private var ports: [SharingPort] { model.status?.sharing_ports ?? [] }
     private var on: Bool {
-        model.sharingPending?.on ?? model.status?.hotspot?.sharing_on ?? (model.status?.lan?.bridge_present ?? false)
+        model.sharingPending?.on ?? model.status?.sharing_on ?? model.status?.hotspot?.sharing_on
+            ?? (model.status?.lan?.bridge_present ?? false)
     }
     private var selected: [String] { model.sharingPending?.ports ?? ports.filter(\.shared).map(\.ifname) }
     private var source: String { model.status?.settings?.uplink_source ?? "auto" }

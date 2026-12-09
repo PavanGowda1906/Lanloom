@@ -64,6 +64,12 @@ pub struct Core<B: PlatformBackend, D: DataPlane> {
     phones: Vec<platform::UsbPhone>,
     ethernet_ports: Vec<platform::EthernetPort>,
     sharing_ports: Vec<platform::SharingPort>,
+    sharing_on: Option<bool>,
+    /// A sharing change runs in the background (Internet Sharing restarts); its result arrives on `sharing_rx`.
+    sharing_applying: bool,
+    sharing_error: Option<String>,
+    sharing_tx: mpsc::Sender<Result<platform::HotspotApplied, String>>,
+    sharing_rx: Option<mpsc::Receiver<Result<platform::HotspotApplied, String>>>,
     probe_asked: Vec<[u8; 6]>,
     local_names: Vec<(String, std::net::Ipv4Addr)>,
     /// (mac, ip) from the ARP table (fixed-address devices), refreshed with each presence probe.
@@ -83,6 +89,7 @@ fn now() -> std::time::Instant {
 impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
     pub fn new(backend: Arc<B>, dataplane: D, mut cfg: router_core::config::Config, power: PowerFn, events: broadcast::Sender<Status>) -> Self {
         let state_dir = PathBuf::from(&cfg.ipc.state_dir);
+        let (sharing_tx, sharing_rx) = mpsc::channel(1);
         // Settings window choices (validated on save; an invalid file is ignored) override the config file.
         let mut saved = router_core::settings::Settings::load(&state_dir.join("settings.json"));
         if saved.is_none() && state_dir.join("devices.json").exists() && !state_dir.join("settings.json").exists() {
@@ -141,6 +148,11 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             phones: Vec::new(),
             ethernet_ports: Vec::new(),
             sharing_ports: Vec::new(),
+            sharing_on: None,
+            sharing_applying: false,
+            sharing_error: None,
+            sharing_tx,
+            sharing_rx: Some(sharing_rx),
             probe_asked: Vec::new(),
             local_names: Vec::new(),
             arp: Vec::new(),
@@ -157,6 +169,9 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         st.phones = self.phones.clone();
         st.ethernet_ports = self.ethernet_ports.clone();
         st.sharing_ports = self.sharing_ports.clone();
+        st.sharing_on = self.sharing_on;
+        st.sharing_applying = self.sharing_applying;
+        st.sharing_error = self.sharing_error.clone();
         st.phone_name = self.sup.link_serial().map(|serial| {
             self.phones.iter().find(|p| p.serial == serial).map(|p| p.name.clone()).unwrap_or_else(|| serial.to_owned())
         });
@@ -171,6 +186,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
     }
 
     async fn refresh_hotspot(&mut self) {
+        self.sharing_on = self.sup.backend().internet_sharing_on();
         self.hotspot = match self.sup.backend().hotspot_settings().await {
             Ok(Some(h)) => Some(router_core::hotspot::HotspotView {
                 ssid: h.ssid,
@@ -221,18 +237,46 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         if enabled && ports.is_empty() {
             return Err((ErrorCode::BadRequest, "Choose at least one port to share to, or switch Internet Sharing off.".into()));
         }
-        let r = self.sup.backend().set_internet_sharing(enabled, &ports).await;
-        self.sharing_ports = self.sup.backend().sharing_ports();
-        self.refresh_hotspot().await;
-        self.sup.request_deep_check();
-        match r {
-            Ok(a) if enabled && a.restarted && !a.back_up => Err((
-                ErrorCode::Internal,
-                "Saved, but Internet Sharing has not come back yet. If it stays off, switch it on in System Settings › Sharing.".into(),
-            )),
-            Ok(_) => Ok(()),
-            Err(e) => Err((ErrorCode::Internal, e.to_string())),
+        if self.sharing_applying {
+            return Err((ErrorCode::BadRequest, "Still applying the last change to Internet Sharing; try again in a moment.".into()));
         }
+        // Internet Sharing takes 10–30 s to restart: do it in the background so status keeps flowing (the app shows
+        // "applying" from `sharing_applying`) and other requests are not held up.
+        self.sharing_applying = true;
+        self.sharing_error = None;
+        let (b, tx) = (Arc::clone(self.sup.backend()), self.sharing_tx.clone());
+        tokio::spawn(async move {
+            let r = b.set_internet_sharing(enabled, &ports).await.map_err(|e| e.to_string()).and_then(|a| {
+                if enabled && a.restarted && !a.back_up {
+                    Err("Internet Sharing has not come back yet. If it stays off, switch it on in System Settings › Sharing.".into())
+                } else {
+                    Ok(a)
+                }
+            });
+            let _ = tx.send(r).await;
+        });
+        Ok(())
+    }
+
+    /// The background sharing change finished.
+    pub async fn sharing_done(&mut self, r: Result<platform::HotspotApplied, String>) {
+        self.sharing_applying = false;
+        if let Err(e) = &r {
+            tracing::warn!("Internet Sharing change: {e}");
+        }
+        self.sharing_error = r.err();
+        self.sharing_ports = self.sup.backend().sharing_ports();
+        self.sup.request_deep_check();
+        self.tick().await;
+    }
+
+    /// Tests: wait for the background sharing change and apply its result.
+    pub async fn finish_sharing(&mut self) {
+        let Some(mut rx) = self.sharing_rx.take() else { return };
+        if let Some(r) = rx.recv().await {
+            self.sharing_done(r).await;
+        }
+        self.sharing_rx = Some(rx);
     }
 
     fn lan_facts<'a>(&'a self, cidrs: &'a [(std::net::Ipv4Addr, u8)]) -> router_core::devices::LanFacts<'a> {
@@ -613,6 +657,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let mut probe = tokio::time::interval(router_core::presence::PROBE_EVERY);
         probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (probe_tx, mut probe_rx) = mpsc::channel::<ProbeResult>(2);
+        let mut sharing_rx = self.sharing_rx.take().unwrap_or_else(|| mpsc::channel(1).1);
         meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         safety.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut platform_open = true;
@@ -683,6 +728,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 }
                 _ = probe.tick() => self.start_probe(&probe_tx),
                 Some(r) = probe_rx.recv() => self.probe_done(r),
+                Some(r) = sharing_rx.recv() => self.sharing_done(r).await,
                 _ = shutdown.changed() => if *shutdown.borrow() { break },
             }
         }

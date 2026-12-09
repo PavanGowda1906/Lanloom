@@ -357,6 +357,10 @@ impl PlatformBackend for FakeBackend {
         Ok(())
     }
 
+    fn internet_sharing_on(&self) -> Option<bool> {
+        Some(!self.lock().knobs.no_bridge)
+    }
+
     fn wifi_uplink(&self) -> Option<platform::WifiUplink> {
         self.lock().knobs.wifi.clone()
     }

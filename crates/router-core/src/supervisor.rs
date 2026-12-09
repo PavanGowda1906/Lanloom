@@ -807,6 +807,9 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                 })
             },
             sharing_ports: Vec::new(), // filled by the broker core
+            sharing_on: None,          // filled by the broker core
+            sharing_applying: false,   // filled by the broker core
+            sharing_error: None,       // filled by the broker core
             phone,
             uplink_installed: self.applied.uplink.is_some(),
             firewall_applied: self.applied.firewall.is_some(),

@@ -142,6 +142,11 @@ impl Drop for Prefs {
     }
 }
 
+/// The last SystemConfiguration error on this thread (diagnostics).
+pub fn last_sc_error() -> i32 {
+    sc_error()
+}
+
 fn sc_error() -> i32 {
     // SAFETY: thread-local last error, no preconditions.
     unsafe { SCError() }

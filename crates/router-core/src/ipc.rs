@@ -106,6 +106,15 @@ pub struct Status {
     /// Ports Internet Sharing can share to, with what is selected (menu: Internet Sharing).
     #[serde(default)]
     pub sharing_ports: Vec<platform::SharingPort>,
+    /// Internet Sharing's own switch (`None` = not readable).
+    #[serde(default)]
+    pub sharing_on: Option<bool>,
+    /// A sharing change is being applied (Internet Sharing restarts, 10–30 s).
+    #[serde(default)]
+    pub sharing_applying: bool,
+    /// Why the last sharing change failed (cleared by the next one).
+    #[serde(default)]
+    pub sharing_error: Option<String>,
     pub phone: Option<PhoneStatus>,
     pub uplink_installed: bool,
     pub firewall_applied: bool,

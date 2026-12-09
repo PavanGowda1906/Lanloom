@@ -21,15 +21,29 @@ final class RouterModel: ObservableObject {
         let ports: [String]
     }
 
-    /// Internet Sharing on/off with these ports in "To devices using".
+    /// Internet Sharing on/off with these ports in "To devices using". The broker accepts at once and applies in
+    /// the background (`sharing_applying`); the menu shows the request until the broker reports it done.
     func setSharing(on: Bool, ports: [String]) {
         sharingBusy = true
         sharingPending = SharingRequest(on: on, ports: ports)
         send(.setSharing(enabled: on, ports: ports)) { [weak self] err in
-            self?.sharingBusy = false
-            self?.sharingPending = nil
-            self?.lastError = err
+            guard let self, let err else { return }
+            self.sharingBusy = false
+            self.sharingPending = nil
+            self.lastError = err
         }
+    }
+
+    /// A status update while a sharing change is in flight: done once the broker no longer applies it.
+    private func trackSharing(_ s: Status) {
+        guard sharingBusy, s.sharing_applying != true else { return }
+        sharingBusy = false
+        if let e = s.sharing_error { lastError = "Internet Sharing: \(e)" }
+        // with the menu open the displayed status is held: show the final state from this update until it closes
+        sharingPending = menuOpen
+            ? SharingRequest(on: s.sharing_on ?? sharingPending?.on ?? false,
+                             ports: (s.sharing_ports ?? []).filter(\.shared).map(\.ifname))
+            : nil
     }
 
     /// "Share from": "auto" | "phone" | "wifi" (a setting, applied live).
@@ -67,12 +81,14 @@ final class RouterModel: ObservableObject {
                 guard let self else { return }
                 self.menuOpen = false
                 if let s = self.heldStatus { self.heldStatus = nil; self.status = s }
+                if !self.sharingBusy { self.sharingPending = nil }
             }
         })
     }
 
     private func apply(_ s: Status) {
         notifier.handle(s.notices ?? [])
+        trackSharing(s)
         if menuOpen { heldStatus = s } else { status = s }
     }
 
