@@ -86,9 +86,11 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         let (mut p1, p2) = UnixStream::pair().unwrap();
         send_fds(a.as_raw_fd(), b"hello", &[p2.as_raw_fd()]).unwrap();
-        drop(p2);
         let mut buf = [0u8; 64];
         let (n, fds) = recv_fds(b.as_raw_fd(), &mut buf).unwrap();
+        // Closed only once received: on macOS 15 (CI) a socket whose last descriptor is closed while it is in flight
+        // can be reclaimed by the unix-socket garbage collector, and the receiver then reads EOF.
+        drop(p2);
         assert_eq!(&buf[..n], b"hello");
         assert_eq!(fds.len(), 1);
         let mut got = UnixStream::from(fds.into_iter().next().unwrap());
