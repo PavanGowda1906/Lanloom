@@ -244,6 +244,27 @@ pub struct LanStatus {
     pub upstream_carrier: CarrierHealth,
     pub faults: Vec<LanFault>,
 }
+/// A port Internet Sharing can share to ("To devices using"): Wi-Fi or a wired port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharingPort {
+    pub ifname: String,
+    /// The hardware port as System Settings shows it (e.g. "Wi-Fi", "USB 10/100 LAN").
+    pub name: String,
+    pub wifi: bool,
+    /// The interface exists now (adapter plugged in).
+    pub present: bool,
+    /// Selected in "To devices using" now.
+    pub shared: bool,
+}
+
+/// The Mac's own Wi-Fi connection as a client (it joined a network): a possible internet source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiUplink {
+    pub ifname: String,
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthernetPort {
     pub ifname: String,
@@ -474,6 +495,21 @@ pub trait PlatformBackend: Send + Sync + 'static {
         _password: Option<&str>,
     ) -> impl Future<Output = Result<HotspotApplied>> + Send {
         async { Err(BackendError::Unsupported("hotspot settings")) }
+    }
+
+    // --- Internet Sharing: on/off and "To devices using" ---
+    /// Ports Internet Sharing can share to, with what is selected now.
+    fn sharing_ports(&self) -> Vec<SharingPort> {
+        Vec::new()
+    }
+    /// Switch Internet Sharing on with exactly these ports selected (restarting it once so they take effect), or
+    /// off. Callers validate the port list against `sharing_ports` first.
+    fn set_internet_sharing(&self, _on: bool, _ports: &[String]) -> impl Future<Output = Result<HotspotApplied>> + Send {
+        async { Err(BackendError::Unsupported("Internet Sharing control")) }
+    }
+    /// The Mac's Wi-Fi as a client with an IPv4 address (not while it is the hotspot's access point).
+    fn wifi_uplink(&self) -> Option<WifiUplink> {
+        None
     }
 
     // --- AirDrop / Continuity radio (AWDL) ---

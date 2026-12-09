@@ -135,6 +135,21 @@ impl MacBackend {
             .unwrap_or_else(|| "en0".into())
     }
 
+    /// Restart Internet Sharing once (it reads its settings when it starts) and wait for the bridge to return.
+    /// Ok((went_down, back_up)).
+    async fn restart_sharing(&self) -> Result<(bool, bool)> {
+        hotspot::set_sharing(false).map_err(BackendError::Other)?;
+        let went_down = self.wait_iface("bridge100", false, 15).await;
+        let mut on = hotspot::set_sharing(true);
+        if on.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            on = hotspot::set_sharing(true);
+        }
+        on.map_err(|e| BackendError::Other(format!("turning Internet Sharing back on: {e} — switch it on in System Settings")))?;
+        let back_up = self.wait_iface("bridge100", true, 30).await;
+        Ok((went_down, back_up))
+    }
+
     async fn wait_iface(&self, name: &str, present: bool, secs: u64) -> bool {
         for _ in 0..secs * 4 {
             if host::if_index(name).is_some() == present {
@@ -593,6 +608,71 @@ impl PlatformBackend for MacBackend {
         out
     }
 
+    fn sharing_ports(&self) -> Vec<SharingPort> {
+        if !self.dynamic_store {
+            return Vec::new();
+        }
+        let Ok(o) = self.run(&["networksetup", "-listnetworkserviceorder"]) else { return Vec::new() };
+        let wifi = self.wifi_ifname();
+        let shared = hotspot::sharing_devices();
+        let mut out: Vec<SharingPort> = Vec::new();
+        for (_service, hw, dev, _enabled) in parse::service_order(&o.stdout) {
+            let is_wifi = dev == wifi;
+            if !(is_wifi || parse::is_ethernet_port(&hw, &dev)) || out.iter().any(|p| p.ifname == dev) {
+                continue;
+            }
+            let present = host::if_index(&dev).is_some();
+            // adapters that are not plugged in are listed only if they are selected (so they can be unticked)
+            if !present && !shared.contains(&dev) {
+                continue;
+            }
+            out.push(SharingPort { shared: shared.contains(&dev), name: hw, wifi: is_wifi, present, ifname: dev });
+        }
+        out.sort_by_key(|p| (!p.wifi, p.name.clone()));
+        out
+    }
+
+    async fn set_internet_sharing(&self, on: bool, ports: &[String]) -> Result<HotspotApplied> {
+        if !self.dynamic_store {
+            return Err(BackendError::Unsupported("Internet Sharing in unit tests"));
+        }
+        if !on {
+            tracing::info!("Internet Sharing: switching off");
+            hotspot::set_sharing(false).map_err(BackendError::Other)?;
+            return Ok(HotspotApplied { restarted: false, back_up: false });
+        }
+        if let Some(src) = hotspot::sharing_source_device()
+            && ports.contains(&src)
+        {
+            return Err(BackendError::Other(format!(
+                "{src} is the connection Internet Sharing shares from, so it can't also be shared to. Change \"Share \
+                 your connection from\" to TetherSource in System Settings › Sharing."
+            )));
+        }
+        tracing::info!("Internet Sharing: to devices using {ports:?}");
+        hotspot::set_sharing_devices(ports).map_err(BackendError::Other)?;
+        if !hotspot::sharing_enabled() {
+            hotspot::set_sharing(true).map_err(BackendError::Other)?;
+            let back_up = self.wait_iface("bridge100", true, 30).await;
+            return Ok(HotspotApplied { restarted: true, back_up });
+        }
+        let (_went_down, back_up) = self.restart_sharing().await?;
+        Ok(HotspotApplied { restarted: true, back_up })
+    }
+
+    fn wifi_uplink(&self) -> Option<WifiUplink> {
+        if !self.dynamic_store {
+            return None;
+        }
+        // read on every reconcile pass: look the Wi-Fi interface up once, not with a subprocess each time
+        static WIFI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let wifi = WIFI.get_or_init(|| self.wifi_ifname()).clone();
+        counters::ipv4_addrs()
+            .into_iter()
+            .find(|(n, ip, _)| *n == wifi && !ip.is_link_local())
+            .map(|(ifname, addr, prefix)| WifiUplink { ifname, addr, prefix })
+    }
+
     fn bridge_clients(&self, bridge: &str) -> Option<Vec<LanClient>> {
         if !self.dynamic_store || bridge.is_empty() {
             return None;
@@ -704,15 +784,7 @@ impl PlatformBackend for MacBackend {
             return Ok(HotspotApplied { restarted: false, back_up: false });
         }
         tracing::info!("hotspot settings changed: restarting Internet Sharing once");
-        hotspot::set_sharing(false).map_err(BackendError::Other)?;
-        let went_down = self.wait_iface("bridge100", false, 15).await;
-        let mut on = hotspot::set_sharing(true);
-        if on.is_err() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            on = hotspot::set_sharing(true);
-        }
-        on.map_err(|e| BackendError::Other(format!("turning Internet Sharing back on: {e} — switch it on in System Settings")))?;
-        let back_up = self.wait_iface("bridge100", true, 30).await;
+        let (went_down, back_up) = self.restart_sharing().await?;
         if !went_down {
             return Err(BackendError::Other(
                 "Saved, but macOS did not restart Internet Sharing, so the hotspot still uses the old settings. Switch \

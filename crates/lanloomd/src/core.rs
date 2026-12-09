@@ -63,6 +63,7 @@ pub struct Core<B: PlatformBackend, D: DataPlane> {
     data_warning_mb: u64,
     phones: Vec<platform::UsbPhone>,
     ethernet_ports: Vec<platform::EthernetPort>,
+    sharing_ports: Vec<platform::SharingPort>,
     probe_asked: Vec<[u8; 6]>,
     local_names: Vec<(String, std::net::Ipv4Addr)>,
     /// (mac, ip) from the ARP table (fixed-address devices), refreshed with each presence probe.
@@ -139,6 +140,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             data_warning_mb,
             phones: Vec::new(),
             ethernet_ports: Vec::new(),
+            sharing_ports: Vec::new(),
             probe_asked: Vec::new(),
             local_names: Vec::new(),
             arp: Vec::new(),
@@ -154,6 +156,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         st.settings = Some(router_core::settings::Settings::from_config(self.sup.config(), self.data_warning_mb));
         st.phones = self.phones.clone();
         st.ethernet_ports = self.ethernet_ports.clone();
+        st.sharing_ports = self.sharing_ports.clone();
         st.phone_name = self.sup.link_serial().map(|serial| {
             self.phones.iter().find(|p| p.serial == serial).map(|p| p.name.clone()).unwrap_or_else(|| serial.to_owned())
         });
@@ -203,6 +206,31 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 tracing::info!("hotspot settings applied (sharing restarted: {})", a.restarted);
                 Ok(())
             }
+            Err(e) => Err((ErrorCode::Internal, e.to_string())),
+        }
+    }
+
+    /// Internet Sharing on/off and "To devices using": only ports Lanloom listed are accepted.
+    async fn set_sharing(&mut self, enabled: bool, mut ports: Vec<String>) -> Result<(), (ErrorCode, String)> {
+        self.sharing_ports = self.sup.backend().sharing_ports();
+        ports.sort();
+        ports.dedup();
+        if let Some(bad) = ports.iter().find(|p| !self.sharing_ports.iter().any(|s| &s.ifname == *p)) {
+            return Err((ErrorCode::BadRequest, format!("{bad} is not a port Internet Sharing can share to.")));
+        }
+        if enabled && ports.is_empty() {
+            return Err((ErrorCode::BadRequest, "Choose at least one port to share to, or switch Internet Sharing off.".into()));
+        }
+        let r = self.sup.backend().set_internet_sharing(enabled, &ports).await;
+        self.sharing_ports = self.sup.backend().sharing_ports();
+        self.refresh_hotspot().await;
+        self.sup.request_deep_check();
+        match r {
+            Ok(a) if enabled && a.restarted && !a.back_up => Err((
+                ErrorCode::Internal,
+                "Saved, but Internet Sharing has not come back yet. If it stays off, switch it on in System Settings › Sharing.".into(),
+            )),
+            Ok(_) => Ok(()),
             Err(e) => Err((ErrorCode::Internal, e.to_string())),
         }
     }
@@ -497,6 +525,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 self.sup.set_engine_placement(placement).await;
                 Ok(())
             }
+            Request::SetSharing { enabled, ports } => self.set_sharing(enabled, ports).await,
             Request::SetHotspot { ssid, channel, security, password } => {
                 self.set_hotspot(ssid, channel, security, password.map(|p| p.0)).await
             }
@@ -550,6 +579,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
     /// Refresh the USB phone list (Settings picker): read-only, at start and on the safety tick.
     pub fn refresh_phones(&mut self) {
         self.ethernet_ports = self.sup.backend().ethernet_ports();
+        self.sharing_ports = self.sup.backend().sharing_ports();
         let never = self.sup.config().phone.never_use.clone();
         self.phones = self.sup.backend().usb_phones().into_iter().filter(|p| !never.contains(&p.serial)).collect();
     }

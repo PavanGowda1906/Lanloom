@@ -433,6 +433,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             self.observed.ap_active = false;
         }
         self.observed.airdrop_up = self.backend.airdrop_radio_up();
+        self.observed.wifi = self.backend.wifi_uplink();
         if deep && self.applied.firewall.is_some() {
             self.observed.firewall_intact = self.backend.firewall_intact().await.unwrap_or(false);
         }
@@ -470,6 +471,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
     pub async fn step(&mut self) -> &Plan {
         let deep = std::mem::take(&mut self.deep_check);
         self.desired.pause_airdrop = self.cfg.lan.pause_airdrop;
+        self.desired.source = self.cfg.phone.uplink_source;
         self.refresh(deep).await;
         let mut errors: Vec<String> = Vec::new();
         if std::mem::take(&mut self.reassert) && self.desired.run && self.applied.recovered {
@@ -643,7 +645,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                     nat: Some(NatSpec {
                         ext_ifname: k.ext_ifname.clone(),
                         lan_cidrs: k.lan_cidrs.clone(),
-                        phone_net: Some(k.phone_net),
+                        phone_net: k.phone_net,
                         loop_guard: k.loop_guard.clone(),
                         blocked: k.blocked.clone(),
                     }),
@@ -791,6 +793,20 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             lid_mode: self.applied.lid_mode,
             // paused as far as the user can tell: held by us and actually down right now
             airdrop_paused: self.applied.airdrop_paused && self.observed.airdrop_up == Some(false),
+            active_source: if self.applied.uplink.is_some() {
+                Some("phone".into())
+            } else {
+                self.applied.firewall.as_ref().and_then(|f| {
+                    if self.observed.wifi.as_ref().is_some_and(|w| w.ifname == f.ext_ifname) {
+                        Some("wifi".into())
+                    } else if matches!(self.observed.phone, PhoneLinkState::Up { .. } | PhoneLinkState::Holding { .. }) {
+                        Some("phone".into()) // VPN owns the Mac's route; shared traffic still goes out the phone
+                    } else {
+                        None
+                    }
+                })
+            },
+            sharing_ports: Vec::new(), // filled by the broker core
             phone,
             uplink_installed: self.applied.uplink.is_some(),
             firewall_applied: self.applied.firewall.is_some(),

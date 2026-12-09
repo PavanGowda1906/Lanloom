@@ -30,6 +30,9 @@ pub enum Request {
     SetEnginePlacement { placement: platform::EnginePlacement },
     /// Hotspot name / channel / security and optionally a new password; restarts Internet Sharing once.
     SetHotspot { ssid: String, channel: u32, security: String, password: Option<Secret> },
+    /// Internet Sharing on/off and the ports in "To devices using" (validated against `sharing_ports`); restarts
+    /// Internet Sharing once.
+    SetSharing { enabled: bool, ports: Vec<String> },
     GetStatus,
     Subscribe,
 }
@@ -97,6 +100,12 @@ pub struct Status {
     /// The AirDrop / Continuity radio is paused while the hotspot is on (Settings).
     #[serde(default)]
     pub airdrop_paused: bool,
+    /// Where the internet comes from right now: "phone", "wifi", or `None`.
+    #[serde(default)]
+    pub active_source: Option<String>,
+    /// Ports Internet Sharing can share to, with what is selected (menu: Internet Sharing).
+    #[serde(default)]
+    pub sharing_ports: Vec<platform::SharingPort>,
     pub phone: Option<PhoneStatus>,
     pub uplink_installed: bool,
     pub firewall_applied: bool,

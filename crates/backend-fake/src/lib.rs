@@ -26,6 +26,10 @@ pub struct FakeKnobs {
     pub iface_ipv4: std::collections::HashMap<String, Vec<(Ipv4Addr, u8)>>,
     /// Sharing bridges (None = "bridge100" 192.168.2.1/24 unless no_bridge).
     pub lan_bridges: Option<Vec<(String, Ipv4Addr, u8)>>,
+    /// The Mac's Wi-Fi as a client (it joined a network).
+    pub wifi: Option<platform::WifiUplink>,
+    /// Ports Internet Sharing can share to (None = Wi-Fi en0 + wired en11, Wi-Fi selected).
+    pub sharing_ports: Option<Vec<platform::SharingPort>>,
     /// The AirDrop radio: None = no such radio; Some(up).
     pub airdrop: Option<bool>,
     /// pause_airdrop fails (the radio stays as it is).
@@ -346,6 +350,36 @@ impl PlatformBackend for FakeBackend {
     fn ack_sleep(&self, ack: SleepAckToken) -> Result<()> {
         self.rec(format!("ack_sleep({})", ack.0));
         Ok(())
+    }
+
+    fn wifi_uplink(&self) -> Option<platform::WifiUplink> {
+        self.lock().knobs.wifi.clone()
+    }
+
+    fn sharing_ports(&self) -> Vec<platform::SharingPort> {
+        let k = &self.lock().knobs;
+        k.sharing_ports.clone().unwrap_or_else(|| {
+            let port = |ifname: &str, name: &str, wifi: bool, shared: bool| platform::SharingPort {
+                ifname: ifname.into(),
+                name: name.into(),
+                wifi,
+                present: true,
+                shared,
+            };
+            vec![port("en0", "Wi-Fi", true, true), port("en11", "USB 10/100 LAN", false, false)]
+        })
+    }
+
+    async fn set_internet_sharing(&self, on: bool, ports: &[String]) -> Result<HotspotApplied> {
+        self.rec(format!("set_internet_sharing({on}, {})", ports.join(",")));
+        let mut cur = self.sharing_ports();
+        let mut s = self.lock();
+        for p in &mut cur {
+            p.shared = on && ports.contains(&p.ifname);
+        }
+        s.knobs.sharing_ports = Some(cur);
+        s.knobs.no_bridge = !on;
+        Ok(HotspotApplied { restarted: on, back_up: on })
     }
 
     fn airdrop_radio_up(&self) -> Option<bool> {

@@ -30,6 +30,8 @@ pub struct Settings {
     pub local_names: Vec<LocalName>,
     /// Pause AirDrop (and Handoff, Universal Control, Sidecar) while the Wi-Fi hotspot is on, for a faster hotspot.
     pub pause_airdrop: bool,
+    /// Where the internet comes from (menu: Internet Sharing › Share from).
+    pub uplink_source: crate::config::UplinkSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +76,7 @@ impl Settings {
             wired_ports: cfg.lan.wired.iter().map(|w| WiredPort { ifname: w.ifname.clone(), service_name: w.service_name.clone() }).collect(),
             local_names: cfg.dns.local_records.iter().map(|r| LocalName { name: r.name.clone(), ip: r.addr }).collect(),
             pause_airdrop: cfg.lan.pause_airdrop,
+            uplink_source: cfg.phone.uplink_source,
         }
     }
 
@@ -105,6 +108,7 @@ impl Settings {
             })
             .collect();
         cfg.lan.pause_airdrop = self.pause_airdrop;
+        cfg.phone.uplink_source = self.uplink_source;
         cfg.dns.local_records = self.local_names.iter().map(|n| LocalRecord { name: n.name.clone(), addr: n.ip }).collect();
     }
 
@@ -204,7 +208,8 @@ pub fn diff(old: &Settings, new: &Settings) -> Changes {
         other: old.hold_grace_secs != new.hold_grace_secs
             || old.lid_cutoff_percent != new.lid_cutoff_percent
             || old.daily_data_warning_mb != new.daily_data_warning_mb
-            || old.pause_airdrop != new.pause_airdrop,
+            || old.pause_airdrop != new.pause_airdrop
+            || old.uplink_source != new.uplink_source,
     }
 }
 

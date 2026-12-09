@@ -108,10 +108,14 @@ struct MenuContent: View {
         guard model.connected, let s else { return "○ Lanloom isn't running" }
         if !s.enabled { return "○ Lanloom — routing is off" }
         let kinds = Set(s.faults.map(\.kind))
+        if kinds.contains("no_wifi_uplink") { return "◐ Share from Wi-Fi: join a Wi-Fi network" }
+        if s.active_source == "wifi" {
+            return kinds.contains("sharing_off") ? "● Wi-Fi internet on this Mac · sharing off" : "● Sharing Wi-Fi internet"
+        }
         if kinds.contains("phone_tethering_off") { return "◐ Turn on USB tethering on the phone" }
         if kinds.contains("phone_absent") { return "◐ Waiting for the phone (USB)" }
         if s.phone?.holding == true { return "◐ Phone reconnecting…" }
-        if kinds.contains("sharing_off") { return "◐ Phone internet on this Mac · hotspot off" }
+        if kinds.contains("sharing_off") { return "● Phone internet on this Mac · sharing off" }
         if s.state?.state == "degraded" { return "◐ Lanloom needs attention" }
         if s.state?.state == "running" { return "● Sharing phone internet" }
         return "◐ Starting…"
@@ -150,7 +154,7 @@ struct MenuContent: View {
         if let l = phoneLine { Text("   " + l) }
         if let l = hotspotLine { Text("   " + l) }
         ForEach(problems, id: \.self) { f in Text("   ⚠︎ \(f.label)") }
-        if model.sharingOff || model.needsReselect {
+        if model.needsReselect {
             Button("   Turn On the Hotspot in Sharing Settings…") { model.openSharingSettings() }
         }
         if model.hooksMissing {
@@ -159,6 +163,9 @@ struct MenuContent: View {
         Divider()
         Toggle("Routing", isOn: Binding(get: { s?.enabled ?? false }, set: { model.send(.setEnabled($0)) }))
             .disabled(!model.connected)
+        if model.connected {
+            SharingMenu(model: model)
+        }
         if model.connected, s?.lan?.bridge_present == true || !model.devices.isEmpty {
             DevicesMenu(model: model)
         }
@@ -243,7 +250,7 @@ struct SettingsWindow: View {
     @ObservedObject var model: RouterModel
     @State private var s = SettingsView(usb_serial: "", hold_grace_secs: 30, dns_upstreams: [], phone_dns_fallback: true,
                                         lid_cutoff_percent: 20, daily_data_warning_mb: 0, wired_ports: [], local_names: [],
-                                        pause_airdrop: false)
+                                        pause_airdrop: false, uplink_source: "auto")
     @State private var newName = ""
     @State private var newIP = ""
     @State private var loaded: SettingsView?
@@ -586,6 +593,56 @@ struct NotificationsMenu: View {
 }
 
 /// "Devices (3)" → one submenu per device: block / allow internet, rename, copy IP.
+/// Internet Sharing in the menu: on/off, where the internet comes from, and the ports it is shared to.
+struct SharingMenu: View {
+    @ObservedObject var model: RouterModel
+
+    private var ports: [SharingPort] { model.status?.sharing_ports ?? [] }
+    private var on: Bool { model.status?.hotspot?.sharing_on ?? (model.status?.lan?.bridge_present ?? false) }
+    private var selected: [String] { ports.filter(\.shared).map(\.ifname) }
+    private var source: String { model.status?.settings?.uplink_source ?? "auto" }
+
+    private func sourceLabel(_ key: String, _ title: String) -> String {
+        let active = model.status?.active_source == key && source == "auto" ? " (in use)" : ""
+        return (source == key ? "✓ " : "    ") + title + active
+    }
+
+    var body: some View {
+        Menu("Internet Sharing: \(on ? "On" : "Off")") {
+            Toggle("Internet Sharing", isOn: Binding(get: { on }, set: { v in
+                // switching on with nothing selected shares to Wi-Fi (the hotspot)
+                let fallback = ports.filter { $0.wifi && $0.present }.map(\.ifname)
+                model.setSharing(on: v, ports: v ? (selected.isEmpty ? fallback : selected) : selected)
+            }))
+            .disabled(model.sharingBusy)
+            if model.sharingBusy { Text("Applying… (sharing restarts, about 10 s)") }
+            Divider()
+            Text("Share from")
+            Button(sourceLabel("auto", "Automatic (phone, else Wi-Fi)")) { model.setSource("auto") }
+            Button(sourceLabel("phone", "Phone (USB tethering)")) { model.setSource("phone") }
+            Button(sourceLabel("wifi", "This Mac's Wi-Fi")) { model.setSource("wifi") }
+            if let a = model.status?.active_source { Text("Now from: \(a == "wifi" ? "Wi-Fi" : "the phone")") }
+            Divider()
+            Text("To devices using")
+            if ports.isEmpty { Text("No ports found") }
+            ForEach(ports) { p in
+                Toggle(p.name + (p.present ? "" : " (unplugged)"), isOn: Binding(get: { p.shared }, set: { v in
+                    var next = selected.filter { $0 != p.ifname }
+                    if v { next.append(p.ifname) }
+                    if next.isEmpty {
+                        model.setSharing(on: false, ports: [])
+                    } else {
+                        model.setSharing(on: true, ports: next)
+                    }
+                }))
+                // the Mac's Wi-Fi can't be the internet source and the hotspot at once
+                .disabled(model.sharingBusy || (p.wifi && source == "wifi"))
+            }
+            if source == "wifi" { Text("Wi-Fi hotspot unavailable while sharing from Wi-Fi") }
+        }
+    }
+}
+
 struct DevicesMenu: View {
     @ObservedObject var model: RouterModel
 

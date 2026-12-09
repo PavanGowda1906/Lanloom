@@ -57,6 +57,18 @@ pub struct PhoneConfig {
     pub gateway_verify_timeout_ms: u64,
     /// USB serials Lanloom must never use (hidden from the Settings phone picker and refused).
     pub never_use: Vec<String>,
+    /// Where the internet comes from: the phone, the Mac's own Wi-Fi connection, or automatic (phone when it is
+    /// tethering, else Wi-Fi).
+    pub uplink_source: UplinkSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UplinkSource {
+    #[default]
+    Auto,
+    Phone,
+    Wifi,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +161,7 @@ impl Default for PhoneConfig {
             gateway_verify_timeout_ms: 500,
             // USB serials Lanloom must never open (other phones, dev boards): set in config.toml
             never_use: Vec::new(),
+            uplink_source: UplinkSource::Auto,
         }
     }
 }

@@ -748,3 +748,32 @@ async fn a_device_leaving_between_passes_goes_offline_from_probe_rounds_alone() 
     assert!(!online(&core), "offline ~25–35 s after leaving, without waiting for a pass");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn internet_sharing_switch_validates_ports_and_reports_them() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let b = FakeBackend::new();
+    let mut core = core_with(&b, &dir);
+    core.handle(1, Request::AcquireLease).await;
+    core.refresh_phones();
+    let st = core.status();
+    assert_eq!(st.sharing_ports.len(), 2);
+    assert!(st.sharing_ports.iter().any(|p| p.ifname == "en0" && p.wifi && p.shared));
+    // only listed ports; at least one while on
+    let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en9".into()] }).await;
+    assert_eq!(code(&r), Some(ErrorCode::BadRequest));
+    let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec![] }).await;
+    assert_eq!(code(&r), Some(ErrorCode::BadRequest));
+    assert!(!b.calls().iter().any(|c| c.starts_with("set_internet_sharing")));
+    // hotspot off, Ethernet only
+    let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en11".into()] }).await;
+    assert_eq!(code(&r), None, "{r:?}");
+    assert!(b.calls().contains(&"set_internet_sharing(true, en11)".to_string()));
+    let st = core.status();
+    assert!(st.sharing_ports.iter().any(|p| p.ifname == "en11" && p.shared));
+    assert!(st.sharing_ports.iter().any(|p| p.ifname == "en0" && !p.shared));
+    // everything off
+    let r = core.handle(1, Request::SetSharing { enabled: false, ports: vec![] }).await;
+    assert_eq!(code(&r), None);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -15,6 +15,8 @@ pub struct Desired {
     pub lid_mode: bool,
     /// Setting: pause the AirDrop / Continuity radio while the Wi-Fi hotspot is on.
     pub pause_airdrop: bool,
+    /// Where the internet comes from (phone, the Mac's Wi-Fi, or automatic).
+    pub source: crate::config::UplinkSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub struct Observed {
     pub ap_active: bool,
     /// The AirDrop / Continuity radio is up (`None` = no such radio).
     pub airdrop_up: Option<bool>,
+    /// The Mac's own Wi-Fi connection (it joined a network), a possible internet source.
+    pub wifi: Option<platform::WifiUplink>,
 }
 
 impl Default for Observed {
@@ -64,6 +68,7 @@ impl Default for Observed {
             action_errors: Vec::new(),
             ap_active: false,
             airdrop_up: None,
+            wifi: None,
         }
     }
 }
@@ -80,7 +85,9 @@ pub struct UplinkKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirewallKey {
     pub ext_ifname: String,
-    pub phone_net: (Ipv4Addr, u8),
+    /// The upstream's own subnet, blocked for LAN clients (the phone's tether subnet). `None` for Wi-Fi: the
+    /// Mac's Wi-Fi network stays reachable from the LAN, as with Internet Sharing.
+    pub phone_net: Option<(Ipv4Addr, u8)>,
     pub loop_guard: Vec<Ipv4Addr>,
     pub blocked: Vec<Ipv4Addr>,
     /// A different bridge or subnet (Sharing restarted elsewhere) rebuilds the rules.
@@ -239,15 +246,34 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
         }),
         _ => None,
     };
+    let holding = matches!(o.phone, PhoneLinkState::Holding { .. });
+    // ---- internet source: the phone, or the Mac's own Wi-Fi connection (never one that overlaps the LAN)
+    let wifi = o.wifi.as_ref().filter(|w| {
+        !o.lan_cidrs.iter().any(|(n, p)| {
+            let p = (*p).min(w.prefix);
+            network(*n, p) == network(w.addr, p)
+        })
+    });
+    let use_wifi = match d.source {
+        crate::config::UplinkSource::Phone => false,
+        crate::config::UplinkSource::Wifi => wifi.is_some(),
+        crate::config::UplinkSource::Auto => up.is_none() && !holding && wifi.is_some(),
+    };
+    if d.source == crate::config::UplinkSource::Wifi && wifi.is_none() {
+        faults.push(Fault::NoWifiUplink);
+    }
     match &o.phone {
+        // the phone is not needed while Wi-Fi carries the internet
+        PhoneLinkState::Absent | PhoneLinkState::TetheringOff if use_wifi => {}
         PhoneLinkState::Absent => faults.push(Fault::PhoneAbsent),
         PhoneLinkState::TetheringOff => faults.push(Fault::PhoneTetheringOff),
         PhoneLinkState::Holding { .. } => faults.push(Fault::PhoneLinkHolding),
         PhoneLinkState::Up { .. } => {}
     }
-    let holding = matches!(o.phone, PhoneLinkState::Holding { .. });
 
-    let want_uplink = if o.vpn_active {
+    let want_uplink = if use_wifi {
+        None // the Mac's own Wi-Fi service is already its primary; no override
+    } else if o.vpn_active {
         faults.push(Fault::VpnActive);
         None
     } else if holding {
@@ -265,14 +291,25 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
     }
 
     // ---- firewall (NAT follows the link; kept through blinks and absence)
-    let want_fw = up.as_ref().map(|u| FirewallKey {
+    let want_fw = if use_wifi {
+        wifi.map(|w| FirewallKey {
+            ext_ifname: w.ifname.clone(),
+            phone_net: None,
+            loop_guard: o.loop_guard_ips.clone(),
+            blocked: o.blocked_ips.clone(),
+            lan_ifname: o.lan_ifname.clone(),
+            lan_cidrs: o.lan_cidrs.clone(),
+        })
+    } else {
+        up.as_ref().map(|u| FirewallKey {
         ext_ifname: u.ifname.clone(),
-        phone_net: (network(u.addr, u.prefix), u.prefix),
+        phone_net: Some((network(u.addr, u.prefix), u.prefix)),
         loop_guard: o.loop_guard_ips.clone(),
         blocked: o.blocked_ips.clone(),
         lan_ifname: o.lan_ifname.clone(),
         lan_cidrs: o.lan_cidrs.clone(),
-    });
+        })
+    };
     if o.firewall_hooks_missing {
         faults.push(Fault::FirewallHooksMissing);
     } else if let Some(fw) = want_fw {
@@ -343,7 +380,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
     });
     let state = if blocking {
         RouterState::Degraded(faults.clone())
-    } else if starting || (a.uplink.is_none() && !o.vpn_active && !holding) {
+    } else if starting || (a.uplink.is_none() && !o.vpn_active && !holding && !use_wifi) {
         RouterState::Starting
     } else {
         RouterState::Running
@@ -404,7 +441,7 @@ mod tests {
         }
         assert!(p.actions.iter().any(|x| matches!(x, Action::InstallUplink(k) if k.ifname == "feth0")));
         assert!(p.actions.iter().any(
-            |x| matches!(x, Action::ApplyFirewall(f) if f.phone_net == (Ipv4Addr::new(10, 136, 188, 0), 24))
+            |x| matches!(x, Action::ApplyFirewall(f) if f.phone_net == Some((Ipv4Addr::new(10, 136, 188, 0), 24)))
         ));
     }
 
@@ -472,7 +509,7 @@ mod tests {
         let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
         assert_eq!(p.actions[0], Action::RemoveUplink);
         assert!(matches!(&p.actions[1], Action::InstallUplink(k) if k.gateway == Ipv4Addr::new(10, 47, 3, 1)));
-        assert!(matches!(&p.actions[2], Action::ApplyFirewall(f) if f.phone_net.0 == Ipv4Addr::new(10, 47, 3, 0)));
+        assert!(matches!(&p.actions[2], Action::ApplyFirewall(f) if f.phone_net.is_some_and(|n| n.0 == Ipv4Addr::new(10, 47, 3, 0))));
     }
 
     #[test]
@@ -506,7 +543,7 @@ mod tests {
         let mut a = started();
         let fw = FirewallKey {
             ext_ifname: "feth0".into(),
-            phone_net: (Ipv4Addr::new(10, 136, 188, 0), 24),
+            phone_net: Some((Ipv4Addr::new(10, 136, 188, 0), 24)),
             loop_guard: vec![],
             blocked: vec![],
             lan_ifname: String::new(),
@@ -551,7 +588,7 @@ mod tests {
         });
         a.firewall = Some(FirewallKey {
             ext_ifname: "feth0".into(),
-            phone_net: (Ipv4Addr::new(10, 136, 188, 0), 24),
+            phone_net: Some((Ipv4Addr::new(10, 136, 188, 0), 24)),
             loop_guard: vec![],
             blocked: vec![],
             lan_ifname: String::new(),
@@ -598,7 +635,7 @@ mod tests {
 
     #[test]
     fn airdrop_paused_while_the_hotspot_is_on_and_only_if_asked() {
-        let d = Desired { run: true, lid_mode: false, pause_airdrop: true };
+        let d = Desired { run: true, lid_mode: false, pause_airdrop: true, ..Default::default() };
         let a = started();
         assert!(plan(&d, &hotspot_on(true), &a, 20).actions.contains(&Action::PauseAirDrop));
         let off = Desired { pause_airdrop: false, ..d.clone() };
@@ -611,7 +648,7 @@ mod tests {
 
     #[test]
     fn airdrop_paused_again_when_found_up_and_left_alone_when_down() {
-        let d = Desired { run: true, lid_mode: false, pause_airdrop: true };
+        let d = Desired { run: true, lid_mode: false, pause_airdrop: true, ..Default::default() };
         let a = Applied { airdrop_paused: true, ..started() };
         assert!(plan(&d, &hotspot_on(true), &a, 20).actions.contains(&Action::PauseAirDrop));
         let p = plan(&d, &hotspot_on(false), &a, 20);
@@ -621,7 +658,7 @@ mod tests {
     #[test]
     fn airdrop_given_back_on_stop_sharing_off_or_setting_off() {
         let paused = Applied { airdrop_paused: true, ..started() };
-        let d = Desired { run: true, lid_mode: false, pause_airdrop: true };
+        let d = Desired { run: true, lid_mode: false, pause_airdrop: true, ..Default::default() };
         let stop = Desired { run: false, ..d.clone() };
         assert!(plan(&stop, &hotspot_on(false), &paused, 20).actions.contains(&Action::ResumeAirDrop));
         let ap_off = Observed { ap_active: false, ..hotspot_on(false) };
@@ -633,5 +670,74 @@ mod tests {
         let p = plan(&stop, &hotspot_on(false), &only, 20);
         assert_eq!(p.actions, vec![Action::ResumeAirDrop]);
         assert_eq!(p.state, RouterState::Off);
+    }
+
+    fn wifi(addr: [u8; 4]) -> Option<platform::WifiUplink> {
+        Some(platform::WifiUplink { ifname: "en0".into(), addr: Ipv4Addr::from(addr), prefix: 24 })
+    }
+
+    fn fw_ext(p: &Plan) -> Option<String> {
+        p.actions.iter().find_map(|a| match a {
+            Action::ApplyFirewall(k) => Some(k.ext_ifname.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn automatic_source_uses_the_phone_then_wifi_when_the_phone_is_gone() {
+        use crate::config::UplinkSource;
+        let d = Desired { run: true, source: UplinkSource::Auto, ..Default::default() };
+        // phone up + Wi-Fi joined: the phone
+        let o = Observed { phone: up([10, 136, 188, 36]), wifi: wifi([172, 19, 47, 198]), ..Observed::default() };
+        let p = plan(&d, &o, &started(), 20);
+        assert_eq!(fw_ext(&p).as_deref(), Some("feth0"));
+        assert!(p.actions.iter().any(|a| matches!(a, Action::InstallUplink(_))));
+        // phone gone: Wi-Fi carries the LAN, no phone fault, no uplink override, running
+        let gone = Observed { phone: PhoneLinkState::Absent, ..o.clone() };
+        let p = plan(&d, &gone, &started(), 20);
+        assert_eq!(fw_ext(&p).as_deref(), Some("en0"));
+        assert!(!p.faults.contains(&Fault::PhoneAbsent), "{:?}", p.faults);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::InstallUplink(_))));
+        let applied = Applied {
+            firewall: Some(FirewallKey {
+                ext_ifname: "en0".into(),
+                phone_net: None,
+                loop_guard: vec![],
+                blocked: vec![],
+                lan_ifname: String::new(),
+                lan_cidrs: vec![],
+            }),
+            ..started()
+        };
+        assert_eq!(plan(&d, &gone, &applied, 20).state, RouterState::Running);
+        // a USB blink: keep the phone (no flapping to Wi-Fi and back)
+        let blink = Observed { phone: PhoneLinkState::Holding { ifname: "feth0".into(), since_unix_ms: 1 }, ..o };
+        assert_eq!(fw_ext(&plan(&d, &blink, &started(), 20)), None);
+    }
+
+    #[test]
+    fn forced_sources_and_a_wifi_network_that_overlaps_the_lan() {
+        use crate::config::UplinkSource;
+        let o = Observed { phone: up([10, 136, 188, 36]), wifi: wifi([172, 19, 47, 198]), ..Observed::default() };
+        let wifi_only = Desired { run: true, source: UplinkSource::Wifi, ..Default::default() };
+        let p = plan(&wifi_only, &o, &started(), 20);
+        assert_eq!(fw_ext(&p).as_deref(), Some("en0"), "Wi-Fi even with the phone up");
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::InstallUplink(_))));
+        let none = Observed { wifi: None, ..o.clone() };
+        assert!(plan(&wifi_only, &none, &started(), 20).faults.contains(&Fault::NoWifiUplink));
+        let phone_only = Desired { run: true, source: UplinkSource::Phone, ..Default::default() };
+        let gone = Observed { phone: PhoneLinkState::Absent, ..o.clone() };
+        let p = plan(&phone_only, &gone, &started(), 20);
+        assert!(p.faults.contains(&Fault::PhoneAbsent) && fw_ext(&p).is_none());
+        // a Wi-Fi network on the hotspot's own subnet is never used (traffic would loop)
+        let overlap = Observed {
+            phone: PhoneLinkState::Absent,
+            wifi: wifi([192, 168, 2, 77]),
+            lan_cidrs: vec![(Ipv4Addr::new(192, 168, 2, 1), 24)],
+            ..Observed::default()
+        };
+        let auto = Desired { run: true, ..Default::default() };
+        let p = plan(&auto, &overlap, &started(), 20);
+        assert!(fw_ext(&p).is_none() && p.faults.contains(&Fault::PhoneAbsent));
     }
 }

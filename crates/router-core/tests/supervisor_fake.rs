@@ -665,3 +665,32 @@ async fn airdrop_pause_failing_or_setting_off_never_degrades_routing() {
     s2.step().await;
     assert!(!b2.calls().iter().any(|c| c.contains("airdrop")), "{:?}", b2.calls());
 }
+
+#[tokio::test]
+async fn phone_unplugged_wifi_carries_the_lan_and_the_phone_takes_over_again() {
+    let b = FakeBackend::new();
+    b.lock().knobs.wifi = Some(platform::WifiUplink { ifname: "en0".into(), addr: Ipv4Addr::new(172, 19, 47, 198), prefix: 24 });
+    let mut s = sup(&b);
+    s.step().await;
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    assert_eq!(s.step().await.state, RouterState::Running);
+    assert_eq!(b.lock().firewall.as_ref().and_then(|f| f.nat.as_ref()).map(|n| n.ext_ifname.clone()).as_deref(), Some("feth0"));
+    assert_eq!(s.status(true, true).active_source.as_deref(), Some("phone"));
+
+    // unplugged (absent): NAT moves to Wi-Fi, the phone's uplink override goes, still running
+    b.set_phone(PhoneLinkState::Absent);
+    let st = s.step().await.state.clone();
+    assert_eq!(st, RouterState::Running, "calls: {:?}", b.calls());
+    let nat = b.lock().firewall.as_ref().and_then(|f| f.nat.clone()).unwrap();
+    assert_eq!(nat.ext_ifname, "en0");
+    assert_eq!(nat.phone_net, None);
+    assert!(b.lock().uplinks.is_empty());
+    assert_eq!(s.status(true, true).active_source.as_deref(), Some("wifi"));
+
+    // back: the phone again
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    assert_eq!(b.lock().firewall.as_ref().and_then(|f| f.nat.as_ref()).map(|n| n.ext_ifname.clone()).as_deref(), Some("feth0"));
+    assert_eq!(b.lock().uplinks.len(), 1);
+}

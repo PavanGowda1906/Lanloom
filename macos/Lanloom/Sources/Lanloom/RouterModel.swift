@@ -11,6 +11,24 @@ final class RouterModel: ObservableObject {
     @Published var status: Status?
     @Published var connected = false
     @Published var lastError: String?
+    /// An Internet Sharing change is being applied (it restarts sharing, ~10 s).
+    @Published var sharingBusy = false
+
+    /// Internet Sharing on/off with these ports in "To devices using".
+    func setSharing(on: Bool, ports: [String]) {
+        sharingBusy = true
+        send(.setSharing(enabled: on, ports: ports)) { [weak self] err in
+            self?.sharingBusy = false
+            self?.lastError = err
+        }
+    }
+
+    /// "Share from": "auto" | "phone" | "wifi" (a setting, applied live).
+    func setSource(_ source: String) {
+        guard var st = status?.settings, st.uplink_source != source else { return }
+        st.uplink_source = source
+        send(.setSettings(st)) { [weak self] err in self?.lastError = err }
+    }
     let notifier = Notifier()
     let speed = SpeedTest()
 

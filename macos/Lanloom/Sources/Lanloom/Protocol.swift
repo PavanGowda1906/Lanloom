@@ -15,6 +15,7 @@ enum Request {
     case setHotspot(ssid: String, channel: Int, security: String, password: String?)
     case setEnginePlacement(String) // "dataplane" | "broker"
     case setSettings(SettingsView)
+    case setSharing(enabled: Bool, ports: [String])
     case getStatus
     case subscribe
 
@@ -38,7 +39,9 @@ enum Request {
                 "wired_ports": s.wired_ports.map { ["ifname": $0.ifname, "service_name": $0.service_name] },
                 "local_names": s.local_names.map { ["name": $0.name, "ip": $0.ip] },
                 "pause_airdrop": s.pause_airdrop,
+                "uplink_source": s.uplink_source,
             ] as [String: Any]]
+        case .setSharing(let on, let ports): return ["op": "set_sharing", "enabled": on, "ports": ports]
         case .setHotspot(let ssid, let channel, let security, let password):
             var j: [String: Any] = ["op": "set_hotspot", "ssid": ssid, "channel": channel, "security": security]
             j["password"] = password ?? NSNull()
@@ -214,6 +217,7 @@ struct SettingsView: Decodable, Hashable {
     var wired_ports: [WiredPortSetting]
     var local_names: [LocalNameSetting]
     var pause_airdrop: Bool
+    var uplink_source: String // "auto" | "phone" | "wifi"
 }
 
 extension SettingsView {
@@ -221,7 +225,7 @@ extension SettingsView {
     init(from decoder: Decoder) throws {
         enum K: String, CodingKey {
             case usb_serial, hold_grace_secs, dns_upstreams, phone_dns_fallback, lid_cutoff_percent, daily_data_warning_mb
-            case wired_ports, local_names, pause_airdrop
+            case wired_ports, local_names, pause_airdrop, uplink_source
         }
         let c = try decoder.container(keyedBy: K.self)
         self.init(
@@ -233,8 +237,19 @@ extension SettingsView {
             daily_data_warning_mb: try c.decode(Int.self, forKey: .daily_data_warning_mb),
             wired_ports: try c.decodeIfPresent([WiredPortSetting].self, forKey: .wired_ports) ?? [],
             local_names: try c.decodeIfPresent([LocalNameSetting].self, forKey: .local_names) ?? [],
-            pause_airdrop: try c.decodeIfPresent(Bool.self, forKey: .pause_airdrop) ?? false)
+            pause_airdrop: try c.decodeIfPresent(Bool.self, forKey: .pause_airdrop) ?? false,
+            uplink_source: try c.decodeIfPresent(String.self, forKey: .uplink_source) ?? "auto")
     }
+}
+
+/// A port Internet Sharing can share to ("To devices using").
+struct SharingPort: Decodable, Hashable, Identifiable {
+    let ifname: String
+    let name: String
+    let wifi: Bool
+    let present: Bool
+    let shared: Bool
+    var id: String { ifname }
 }
 
 struct EthernetPort: Decodable, Hashable {
@@ -327,6 +342,8 @@ struct Status: Decodable, Hashable {
     let ethernet_ports: [EthernetPort]?
     let phone_name: String?
     let airdrop_paused: Bool?
+    let active_source: String?
+    let sharing_ports: [SharingPort]?
 
     var title: String {
         switch state?.state ?? "off" {

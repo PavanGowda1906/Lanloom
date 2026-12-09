@@ -48,10 +48,11 @@ pub fn status_line(s: &router_core::ipc::Status) -> String {
     };
     let faults: Vec<String> = s.faults.iter().map(|f| format!("{f:?}")).collect();
     format!(
-        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} nat={} dns={} lan=[{lan}] devices={}/{} blocked={} lid={} faults=[{}]",
+        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} source={} nat={} dns={} lan=[{lan}] devices={}/{} blocked={} lid={} faults=[{}]",
         if s.enabled { "on" } else { "off" },
         if s.lease_held { "held" } else { "none" },
         if s.uplink_installed { "phone" } else { "as-before" },
+        s.active_source.as_deref().unwrap_or("-"),
         if s.firewall_applied { "on" } else { "off" },
         if s.dns_running { "on" } else { "off" },
         s.devices.iter().filter(|d| d.online).count(),

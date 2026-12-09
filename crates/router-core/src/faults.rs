@@ -24,13 +24,16 @@ pub enum Fault {
     ThermalRevert,
     /// A full-tunnel VPN owns the primary route; our uplink yields (T-R11). Informational.
     VpnActive,
+    /// "Share from: Wi-Fi" is chosen but the Mac is not connected to a Wi-Fi network (or the Wi-Fi is the hotspot).
+    NoWifiUplink,
     BackendError(String),
 }
 
 impl Fault {
     /// Informational faults don't make the router `Degraded` on their own.
     pub fn is_informational(&self) -> bool {
-        matches!(self, Fault::PhoneLinkHolding | Fault::VpnActive)
+        // Internet Sharing off is a choice (the menu switch): the Mac itself is still online.
+        matches!(self, Fault::PhoneLinkHolding | Fault::VpnActive | Fault::SharingOff)
     }
     /// Needs a user action button rather than auto-repair.
     pub fn needs_user(&self) -> bool {

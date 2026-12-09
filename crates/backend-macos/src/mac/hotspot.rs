@@ -209,6 +209,32 @@ pub fn sharing_devices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Select the ports in "To devices using" (`NAT.SharingDevices`), the way System Settings does (root). Internet
+/// Sharing reads this when it starts.
+pub fn set_sharing_devices(devices: &[String]) -> Result<(), String> {
+    let mut p = Prefs::open(NAT_PREFS)?;
+    p.lock()?;
+    let mut d = p.mutable_copy("NAT");
+    let items: Vec<CFString> = devices.iter().map(|s| CFString::new(s)).collect();
+    let arr = core_foundation::array::CFArray::from_CFTypes(&items);
+    d.set(CFString::new("SharingDevices"), arr.as_CFType());
+    p.set_commit_apply("NAT", &d)
+}
+
+/// The interface Internet Sharing shares *from* (`NAT.PrimaryInterface.Device`; `lo0` = Lanloom's TetherSource).
+pub fn sharing_source_device() -> Option<String> {
+    Prefs::open(NAT_PREFS)
+        .ok()
+        .and_then(|p| p.get_dict("NAT"))
+        .and_then(|d| d.find(CFString::new("PrimaryInterface")).map(|v| v.clone()))
+        .and_then(|v| v.downcast::<CFDictionary>())
+        .and_then(|d| {
+            // SAFETY: an untyped CFDictionary from the prefs, re-wrapped with CFString keys / CFType values.
+            let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(d.as_concrete_TypeRef()) };
+            dict_str(&d, "Device")
+        })
+}
+
 /// Switch Internet Sharing on/off the way the Sharing toggle does (root).
 pub fn set_sharing(on: bool) -> Result<(), String> {
     let mut p = Prefs::open(NAT_PREFS)?;
