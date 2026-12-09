@@ -13,12 +13,21 @@ final class RouterModel: ObservableObject {
     @Published var lastError: String?
     /// An Internet Sharing change is being applied (it restarts sharing, ~10 s).
     @Published var sharingBusy = false
+    /// What was just asked for, shown at once while Internet Sharing restarts (the broker answers when it is back).
+    @Published var sharingPending: SharingRequest?
+
+    struct SharingRequest: Equatable {
+        let on: Bool
+        let ports: [String]
+    }
 
     /// Internet Sharing on/off with these ports in "To devices using".
     func setSharing(on: Bool, ports: [String]) {
         sharingBusy = true
+        sharingPending = SharingRequest(on: on, ports: ports)
         send(.setSharing(enabled: on, ports: ports)) { [weak self] err in
             self?.sharingBusy = false
+            self?.sharingPending = nil
             self?.lastError = err
         }
     }

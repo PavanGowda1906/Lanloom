@@ -598,8 +598,10 @@ struct SharingMenu: View {
     @ObservedObject var model: RouterModel
 
     private var ports: [SharingPort] { model.status?.sharing_ports ?? [] }
-    private var on: Bool { model.status?.hotspot?.sharing_on ?? (model.status?.lan?.bridge_present ?? false) }
-    private var selected: [String] { ports.filter(\.shared).map(\.ifname) }
+    private var on: Bool {
+        model.sharingPending?.on ?? model.status?.hotspot?.sharing_on ?? (model.status?.lan?.bridge_present ?? false)
+    }
+    private var selected: [String] { model.sharingPending?.ports ?? ports.filter(\.shared).map(\.ifname) }
     private var source: String { model.status?.settings?.uplink_source ?? "auto" }
     /// The Mac's Wi-Fi carries the internet (chosen, or in use now): ticking it as a hotspot would cut it.
     private var wifiIsSource: Bool { source == "wifi" || model.status?.active_source == "wifi" }
@@ -610,14 +612,14 @@ struct SharingMenu: View {
     }
 
     var body: some View {
-        Menu("Internet Sharing: \(on ? "On" : "Off")") {
+        Menu("Internet Sharing: \(model.sharingBusy ? (on ? "turning on…" : "turning off…") : (on ? "On" : "Off"))") {
             Toggle("Internet Sharing", isOn: Binding(get: { on }, set: { v in
                 // switching on with nothing selected shares to Wi-Fi (the hotspot)
                 let fallback = ports.filter { $0.wifi && $0.present }.map(\.ifname)
                 model.setSharing(on: v, ports: v ? (selected.isEmpty ? fallback : selected) : selected)
             }))
             .disabled(model.sharingBusy)
-            if model.sharingBusy { Text("Applying… (sharing restarts, about 10 s)") }
+            if model.sharingBusy { Text("Applying… Internet Sharing restarts (10–30 s)") }
             Divider()
             Text("Share from")
             Button(sourceLabel("auto", "Automatic (phone, else Wi-Fi)")) { model.setSource("auto") }
@@ -628,7 +630,7 @@ struct SharingMenu: View {
             Text("To devices using")
             if ports.isEmpty { Text("No ports found") }
             ForEach(ports) { p in
-                Toggle(p.name + (p.present ? "" : " (unplugged)"), isOn: Binding(get: { p.shared }, set: { v in
+                Toggle(p.name + (p.present ? "" : " (unplugged)"), isOn: Binding(get: { selected.contains(p.ifname) }, set: { v in
                     var next = selected.filter { $0 != p.ifname }
                     if v { next.append(p.ifname) }
                     if next.isEmpty {
