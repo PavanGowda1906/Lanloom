@@ -4,8 +4,11 @@ Lanloom turns a Mac into a router whose internet comes from an Android phone ove
 
 - The Mac goes online through the phone's USB tethering, without any driver install on the Mac or app on the phone.
 - macOS **Internet Sharing** (Wi-Fi hotspot and/or Ethernet ports) shares that connection with your other devices.
-- A menu-bar app shows what is going on and gives you the controls: routing on/off, connected devices (rename,
-  block), live speed and data used, a speed test, hotspot settings, Lid-Closed Mode and notifications.
+- When the phone isn't tethering, it can share the Wi-Fi network the Mac has joined instead (for example to a
+  server on an Ethernet cable).
+- A menu-bar app shows what is going on and gives you the controls: routing on/off, **Internet Sharing** (on/off,
+  where the internet comes from, which ports it is shared to), connected devices (rename, block), live speed and data
+  used, a speed test, hotspot settings, Lid-Closed Mode and notifications.
 
 > **Status:** v1, macOS only, tested on Apple Silicon. Linux and Windows backends are stubs. Builds published on
 > GitHub Releases are **ad-hoc signed and not notarized** (see [Install](#install)).
@@ -33,10 +36,13 @@ Android phone ══ USB (RNDIS tethering) ══▶ Lanloom phone-link engine �
    placeholder service (`TetherSource`), routes the clients out of the phone link with its own pf anchor
    (`com.apple/400.lanloom`: NAT, isolation from the phone's subnet, per-device blocking) and serves DNS, including
    automatic `device-name.lan` names.
-4. **Reconciler.** A root broker (`lanloomd`) re-reads the real state on every event and converges to what you
+4. **Internet source.** *Automatic* uses the phone while it is tethering and otherwise the Wi-Fi network the Mac
+   has joined (only possible while the Wi-Fi isn't the hotspot); *Phone* or *This Mac's Wi-Fi* force one. The pf
+   anchor NATs out of whichever is in use.
+5. **Reconciler.** A root broker (`lanloomd`) re-reads the real state on every event and converges to what you
    asked for. Everything it changes on the system is journaled first, undone when you stop routing, and undone
    again after a crash or reboot.
-5. **Privilege split.** The broker runs as root but parses no network input. DNS and the USB engine run in a
+6. **Privilege split.** The broker runs as root but parses no network input. DNS and the USB engine run in a
    separate process as `nobody`. The app talks to the broker over a local socket that checks the app's code
    signature.
 
@@ -106,9 +112,27 @@ safer install.
 ### First-time setup
 
 1. On the phone: plug in the cable and turn on **USB tethering** (Settings › Hotspot & tethering).
-2. On the Mac: System Settings › General › Sharing › **Internet Sharing**: share your connection from
-   **TetherSource**, to **Wi-Fi** (and/or your Ethernet ports), set the Wi-Fi name and password, turn it on.
-3. Open Lanloom from the menu bar and switch **Routing** on.
+2. On the Mac, once: System Settings › General › Sharing › **Internet Sharing** (ⓘ): share your connection from
+   **TetherSource**, and set the Wi-Fi name and password. After that, everything else is in Lanloom's menu.
+3. **Full Disk Access for the service (needed for Hotspot Settings).** macOS protects the Wi-Fi settings file even
+   from root services, so Lanloom can't read or change the hotspot's name, channel or security without it. System
+   Settings › Privacy & Security › **Full Disk Access** › **+** › ⌘⇧G and add
+   `/Library/Application Support/Lanloom/bin/lanloomd` (Option A, LaunchDaemon install) or
+   `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd` (Login Items install), switched on. Then restart it:
+   `sudo launchctl kickstart -k system/dev.lanloom.broker`. Updates keep the permission (same signing certificate).
+4. Open Lanloom from the menu bar and switch **Routing** on.
+
+### Using it
+
+- **Internet Sharing** menu: the switch turns sharing on/off; **Share from** picks Automatic, Phone or This Mac's
+  Wi-Fi; **To devices using** ticks the ports to share to (untick Wi-Fi to turn the hotspot off and keep sharing
+  over Ethernet). Each change restarts Internet Sharing once (10–30 s); the menu shows "turning on/off…" until it
+  is done.
+- **Devices on Hotspot**: who is connected (Wi-Fi and wired, including fixed-address devices), rename or block
+  their internet.
+- **Hotspot Settings…**: name, password, channel (2.4 GHz 1–11, 5 GHz 36–48 and 149–161) and security.
+- **Settings…**: phone choice, DNS, wired ports with their own network, local `.lan` names, AirDrop pause,
+  Lid-Closed Mode cutoff, daily data warning.
 
 ---
 
@@ -166,6 +190,11 @@ tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build
   with Internet Sharing.
 - **"Phone has no internet":** if the link is up but nothing loads, check that the phone itself has mobile data,
   and toggle USB tethering off and on.
+- **"Waiting for the phone" with tethering on:** the phone may be on `phone.never_use` in your config (it is never
+  opened then), or another phone is tethering too (pick one in Settings › Phone).
+- **Hotspot Settings… greyed out:** the service has no Full Disk Access (see First-time setup, step 3).
+- **Ethernet speed:** a 100 Mbit/s USB Ethernet adapter caps a wired device near 94 Mbit/s; use a gigabit adapter
+  to get the phone's full speed.
 
 ## Repository layout
 

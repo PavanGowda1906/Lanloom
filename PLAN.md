@@ -121,7 +121,8 @@ default methods so stub backends keep compiling.
 |---|---|---|---|
 | events | `SCDynamicStore`, `SCPreferences`, IOKit power / clamshell / battery | rtnetlink, logind, UPower | IP helper notifications, power settings |
 | phone link | userspace RNDIS: `nusb` + `feth` + BPF (§2.5) | inbox `rndis_host` netdev, found by USB serial | inbox RNDIS adapter, found by PnP serial |
-| uplink | dynamic-store service `dev.lanloom` with `OverridePrimary` at `feth0` | default route + resolved per-link DNS | route + interface metric |
+| uplink | dynamic-store service `dev.lanloom` with `OverridePrimary` at `feth0`; with the Wi-Fi source, the Mac's own Wi-Fi service stays primary | default route + resolved per-link DNS | route + interface metric |
+| sharing control | `com.apple.nat` `NAT.Enabled` / `SharingDevices` via SCPreferences, one restart per change | own bridge membership | hotspot on/off |
 | LAN | supervise Internet Sharing (`bridge100`); add wired ports to its bridge | own bridge + hostapd | Mobile Hotspot supervision |
 | firewall | anchor `com.apple/400.lanloom`, reference-counted `pfctl -E` / `-X` | own `nft` table | WFP sub-layer |
 | power | IOPM assertion; lid mode = `pmset disablesleep`, journaled | logind inhibitors | `SetThreadExecutionState`, powercfg |
@@ -216,6 +217,15 @@ step does not block independent ones.
 **Stop (reverse order, idempotent):** DNS and data plane → uplink → anchor (flush only ours, release our pf
 token) → phone link (release USB, destroy only our `feth` pair) → forwarding restored → power assertions and lid
 mode → wired ports → TetherSource **disabled, never deleted** → AirDrop radio given back.
+
+**Internet source** (`phone.uplink_source`): `auto` uses the phone while it is `Up` or `Holding` (a blink never
+flips to Wi-Fi), otherwise the Mac's Wi-Fi when it has a client address that does not overlap a LAN subnet;
+`phone` / `wifi` force one (`NoWifiUplink` when Wi-Fi is forced but absent). With Wi-Fi in use there is no uplink
+override, the anchor NATs out of the Wi-Fi interface (with `rtable` to it) and phone faults are not shown.
+
+**Internet Sharing control:** `SetSharing { enabled, ports }` writes `NAT.SharingDevices` / `NAT.Enabled` and
+restarts sharing once, in a background task so status keeps flowing (`sharing_applying`, then `sharing_error`).
+Sharing off is informational: the Mac stays online, and the LAN steps that cannot succeed are not "starting".
 
 **Lifetime:** routing runs until the user stops it; it does not depend on the app staying open (a missed
 heartbeat never tears routing down).
@@ -318,3 +328,8 @@ are summarised where they matter in this document.
   local names as settings.
 - AirDrop radio pausing while the hotspot is on: opt-in setting (it also stops Handoff, Universal Control and
   Sidecar).
+- Internet Sharing is controlled from the menu (on/off, "To devices using"); the internet source is automatic
+  (phone, else the Mac's Wi-Fi) or forced.
+- A device's IP is the one it uses now: a left-over DHCP lease loses to a different live ARP entry.
+- The broker needs Full Disk Access to read/write the hotspot's Wi-Fi settings (macOS returns EPERM to root
+  otherwise).
