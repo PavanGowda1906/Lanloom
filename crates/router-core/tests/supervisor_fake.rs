@@ -256,9 +256,11 @@ async fn sharing_off_still_brings_the_mac_online() {
     assert!(b.lock().phone_open, "phone link opened despite LAN failures");
     assert_eq!(b.lock().uplinks.len(), 1, "Mac online");
     assert!(b.lock().firewall.is_some(), "NAT staged for when the LAN appears");
-    assert!(matches!(p.state, RouterState::Degraded(_)));
-    assert!(p.faults.iter().any(|f| matches!(f, Fault::BackendError(e) if e.starts_with("attach wired"))));
-    assert!(p.faults.iter().any(|f| matches!(f, Fault::BackendError(e) if e.starts_with("start dns"))));
+    // Sharing off is a choice now (the menu switch): the Mac is online, so Running, with SharingOff shown and the
+    // LAN steps' consequential errors folded into it.
+    assert_eq!(p.state, RouterState::Running, "{:?}", p.faults);
+    assert!(p.faults.contains(&Fault::SharingOff));
+    assert!(!p.faults.iter().any(|f| matches!(f, Fault::BackendError(e) if e.starts_with("attach wired") || e.starts_with("start dns"))));
     // Sharing comes up: everything converges.
     b.lock().knobs.no_bridge = false;
     let p = s.step().await.clone();
@@ -693,4 +695,30 @@ async fn phone_unplugged_wifi_carries_the_lan_and_the_phone_takes_over_again() {
     s.step().await;
     assert_eq!(b.lock().firewall.as_ref().and_then(|f| f.nat.as_ref()).map(|n| n.ext_ifname.clone()).as_deref(), Some("feth0"));
     assert_eq!(b.lock().uplinks.len(), 1);
+}
+
+#[tokio::test]
+async fn sharing_off_by_choice_still_runs_and_wifi_without_any_phone_runs() {
+    // Internet Sharing off (no bridge): the Mac is still online through the phone → Running, not stuck Starting
+    let b = FakeBackend::new();
+    b.lock().knobs.no_bridge = true;
+    let mut s = Supervisor::new(Arc::new(b.clone()), FakeDp { fail: true, ..Default::default() }, Config::default());
+    s.step().await;
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    let p = s.step().await.clone();
+    assert_eq!(p.state, RouterState::Running, "faults {:?} calls {:?}", p.faults, b.calls());
+
+    // no phone ever plugged in, the Mac on Wi-Fi: the LAN goes out Wi-Fi → Running
+    let b = FakeBackend::new();
+    b.lock().knobs.usb_phones = Some(vec![]);
+    b.lock().knobs.wifi = Some(platform::WifiUplink { ifname: "en0".into(), addr: Ipv4Addr::new(172, 19, 47, 198), prefix: 24 });
+    let mut s = sup(&b);
+    s.step().await;
+    s.desired.run = true;
+    s.step().await;
+    let p = s.step().await.clone();
+    assert_eq!(p.state, RouterState::Running, "faults {:?} calls {:?}", p.faults, b.calls());
+    assert_eq!(b.lock().firewall.as_ref().and_then(|f| f.nat.as_ref()).map(|n| n.ext_ifname.clone()).as_deref(), Some("en0"));
 }

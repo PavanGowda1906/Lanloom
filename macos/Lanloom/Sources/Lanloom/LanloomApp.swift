@@ -601,6 +601,8 @@ struct SharingMenu: View {
     private var on: Bool { model.status?.hotspot?.sharing_on ?? (model.status?.lan?.bridge_present ?? false) }
     private var selected: [String] { ports.filter(\.shared).map(\.ifname) }
     private var source: String { model.status?.settings?.uplink_source ?? "auto" }
+    /// The Mac's Wi-Fi carries the internet (chosen, or in use now): ticking it as a hotspot would cut it.
+    private var wifiIsSource: Bool { source == "wifi" || model.status?.active_source == "wifi" }
 
     private func sourceLabel(_ key: String, _ title: String) -> String {
         let active = model.status?.active_source == key && source == "auto" ? " (in use)" : ""
@@ -636,9 +638,9 @@ struct SharingMenu: View {
                     }
                 }))
                 // the Mac's Wi-Fi can't be the internet source and the hotspot at once
-                .disabled(model.sharingBusy || (p.wifi && source == "wifi"))
+                .disabled(model.sharingBusy || (p.wifi && wifiIsSource))
             }
-            if source == "wifi" { Text("Wi-Fi hotspot unavailable while sharing from Wi-Fi") }
+            if wifiIsSource { Text("Wi-Fi hotspot unavailable: Wi-Fi is the internet source") }
         }
     }
 }

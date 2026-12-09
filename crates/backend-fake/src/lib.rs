@@ -253,15 +253,20 @@ impl PlatformBackend for FakeBackend {
 
     async fn lan_status(&self, spec: &LanSpec) -> Result<LanStatus> {
         let s = self.lock();
+        let up = !s.knobs.no_bridge;
+        let mut faults = s.knobs.lan_faults.clone();
+        if !up && !faults.contains(&LanFault::SharingOff) {
+            faults.push(LanFault::SharingOff);
+        }
         Ok(LanStatus {
-            bridge_present: true,
-            bridge_addrs: vec![spec.primary_cidr],
-            members: spec.wired_members.iter().map(|m| m.ifname.clone()).collect(),
-            ap_active: true,
+            bridge_present: up,
+            bridge_addrs: if up { vec![spec.primary_cidr] } else { Vec::new() },
+            members: if up { spec.wired_members.iter().map(|m| m.ifname.clone()).collect() } else { Vec::new() },
+            ap_active: up,
             absent_members: Vec::new(),
             clients: s.knobs.clients.clone(),
             upstream_carrier: if s.carrier_enabled { CarrierHealth::Ok } else { CarrierHealth::Disabled },
-            faults: s.knobs.lan_faults.clone(),
+            faults,
         })
     }
 

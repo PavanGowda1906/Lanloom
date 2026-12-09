@@ -96,6 +96,7 @@ struct Fault: Decodable, Hashable {
         case "battery_cutoff": return "Lid mode reverted: low battery"
         case "thermal_revert": return "Lid mode reverted: thermal"
         case "vpn_active": return "A VPN is on: this Mac's own traffic uses it"
+        case "no_wifi_uplink": return "Share from Wi-Fi: this Mac is not on a Wi-Fi network"
         case "backend_error": return detail ?? "Internal error"
         default: return detail.map { "\(kind): \($0)" } ?? kind
         }

@@ -375,8 +375,14 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
         });
     }
     let blocking = faults.iter().any(|f| !f.is_informational());
-    let starting = actions.iter().any(|x| {
-        matches!(x, Action::EnsureCarrier | Action::AttachWired | Action::OpenPhoneLink | Action::StartDns)
+    // Steps that cannot succeed by choice are not "starting": the LAN ones while Internet Sharing is off, the
+    // phone link while Wi-Fi carries the internet.
+    let sharing_off = faults.contains(&Fault::SharingOff);
+    let starting = actions.iter().any(|x| match x {
+        Action::EnsureCarrier => true,
+        Action::AttachWired | Action::StartDns => !sharing_off,
+        Action::OpenPhoneLink => !use_wifi,
+        _ => false,
     });
     let state = if blocking {
         RouterState::Degraded(faults.clone())

@@ -195,7 +195,7 @@ impl Notifier {
                 unix_ms,
                 NoticeKind::HotspotDown,
                 "Hotspot is off",
-                "Internet Sharing was switched off. Switch it on in System Settings › Sharing to bring the hotspot back.",
+                "Internet Sharing is off. Switch it on from Lanloom's menu (Internet Sharing) to bring it back.",
             );
             self.hotspot_down_told = true;
             self.hotspot_was_up_since = None;
