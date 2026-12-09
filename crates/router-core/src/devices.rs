@@ -117,15 +117,19 @@ pub struct LanFacts<'a> {
 }
 
 impl LanFacts<'_> {
-    /// A device's IP: its current lease on the hotspot subnet, else its ARP entry on a LAN subnet.
+    /// A device's IP: the address it is using now. That is its current lease on the hotspot subnet, unless the ARP
+    /// table shows it on a different LAN address and not on the leased one: then the lease is left over from an
+    /// earlier DHCP run (e.g. a server that got a lease once, then switched to a fixed address) and the ARP entry
+    /// wins. Devices with a fixed address and no lease get their ARP entry.
     pub fn ip_of(&self, mac: &[u8; 6]) -> Option<Ipv4Addr> {
-        if let Some(l) = lease_for(self.leases, mac, self.subnet) {
-            return Some(l.ip);
-        }
         let in_lan = |ip: &Ipv4Addr| {
             self.lan_cidrs.iter().any(|(n, p)| crate::config::network(*ip, *p) == crate::config::network(*n, *p))
         };
-        self.arp.iter().find(|(m, ip)| m == mac && in_lan(ip)).map(|(_, ip)| *ip)
+        let live: Vec<Ipv4Addr> = self.arp.iter().filter(|(m, ip)| m == mac && in_lan(ip)).map(|(_, ip)| *ip).collect();
+        match lease_for(self.leases, mac, self.subnet) {
+            Some(l) if live.is_empty() || live.contains(&l.ip) => Some(l.ip),
+            _ => live.first().copied(),
+        }
     }
 
     /// The name the device announced (DHCP).
@@ -272,7 +276,7 @@ mod tests {
 
     #[test]
     fn fixed_address_devices_get_their_ip_from_arp_and_can_be_blocked() {
-        const DEB: [u8; 6] = [0x00, 0x1c, 0xc0, 0x80, 0xee, 0x9d];
+        const DEB: [u8; 6] = [0x02, 0x5a, 0x11, 0x22, 0x33, 0x44];
         let arp = [(DEB, Ipv4Addr::new(192, 168, 5, 10)), (IPHONE, Ipv4Addr::new(10, 136, 188, 5))];
         let cidrs = [(Ipv4Addr::new(192, 168, 2, 0), 24), (Ipv4Addr::new(192, 168, 0, 0), 16)];
         let facts = LanFacts { leases: &[], arp: &arp, subnet: LAN, lan_cidrs: &cidrs };
@@ -285,6 +289,25 @@ mod tests {
         assert_eq!(facts.ip_of(&IPHONE), None, "ARP entries outside the LAN (the phone link) are ignored");
         prefs.set_blocked(&DEB, true);
         assert_eq!(blocked_ips(&facts, &prefs), vec![Ipv4Addr::new(192, 168, 5, 10)]);
+    }
+
+    #[test]
+    fn a_left_over_lease_loses_to_the_address_the_device_is_using() {
+        const DEB: [u8; 6] = [0x02, 0x5a, 0x11, 0x22, 0x33, 0x44];
+        let cidrs = [(Ipv4Addr::new(192, 168, 2, 0), 24)];
+        let leases = vec![lease("deb", [192, 168, 2, 12], DEB)];
+        // got .12 from DHCP once, now runs on a fixed .250
+        let arp = [(DEB, Ipv4Addr::new(192, 168, 2, 250))];
+        let facts = LanFacts { leases: &leases, arp: &arp, subnet: LAN, lan_cidrs: &cidrs };
+        assert_eq!(facts.ip_of(&DEB), Some(Ipv4Addr::new(192, 168, 2, 250)));
+        assert_eq!(facts.announced(&DEB).as_deref(), Some("deb"), "its announced name is still used");
+        // the lease is in use (ARP has it too, plus an old entry): the lease wins
+        let arp2 = [(DEB, Ipv4Addr::new(192, 168, 2, 250)), (DEB, Ipv4Addr::new(192, 168, 2, 12))];
+        let facts2 = LanFacts { leases: &leases, arp: &arp2, subnet: LAN, lan_cidrs: &cidrs };
+        assert_eq!(facts2.ip_of(&DEB), Some(Ipv4Addr::new(192, 168, 2, 12)));
+        // nothing in ARP yet (just joined): the lease
+        let facts3 = LanFacts { leases: &leases, arp: &[], subnet: LAN, lan_cidrs: &cidrs };
+        assert_eq!(facts3.ip_of(&DEB), Some(Ipv4Addr::new(192, 168, 2, 12)));
     }
 
     #[test]
