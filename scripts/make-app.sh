@@ -18,8 +18,8 @@ cargo build --release --manifest-path "$ROOT/Cargo.toml" -p backend-macos --exam
 # LANLOOM_BUILD_DIR: build somewhere else (offline checks must never replace the app a live test is running from)
 APP="${LANLOOM_BUILD_DIR:-$ROOT/build}/Lanloom.app"
 CONF="/Library/Application Support/Lanloom/config.toml"
-# LANLOOM_VERSION: the app version (CI sets 0.1.<run number>); LANLOOM_BUILD_NUMBER: CFBundleVersion
-VERSION="${LANLOOM_VERSION:-0.1.0}"
+# LANLOOM_VERSION: the app version (default: today, YYYY.M.D); LANLOOM_BUILD_NUMBER: CFBundleVersion
+VERSION="${LANLOOM_VERSION:-$(date -u +%Y.%-m.%-d)}"
 BUILD_NUMBER="${LANLOOM_BUILD_NUMBER:-1}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin" "$APP/Contents/Library/LaunchDaemons"

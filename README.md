@@ -117,7 +117,7 @@ safer install.
 ```sh
 scripts/make-app.sh                    # → build/Lanloom.app (ad-hoc signed)
 SIGN_ID="Lanloom Local Dev" scripts/make-app.sh    # signed with your identity
-LANLOOM_VERSION=0.2.0 scripts/make-app.sh          # set the app version
+LANLOOM_VERSION=2026.12.9 scripts/make-app.sh      # set the app version (default: today)
 ```
 
 `make-app.sh` builds the SwiftUI app with SwiftPM and the two Rust daemons with Cargo (release), assembles the
@@ -152,8 +152,8 @@ of `deploy/config.example.toml` when it exists. Everything else is set from the 
 ### Releases
 
 `.github/workflows/release.yml` runs on every push to `main` (Markdown-only changes are skipped): it runs the
-tests, builds the app as version `0.1.<run number>`, packs `Lanloom-<version>.dmg` and publishes it as a GitHub
-Release with that tag.
+tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build number = run number), packs
+`Lanloom-YYYY.MM.DD-<run>.dmg` and publishes it as a GitHub Release tagged `vYYYY.MM.DD-<run>`.
 
 ---
 

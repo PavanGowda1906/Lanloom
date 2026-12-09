@@ -18,10 +18,14 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15   # Apple Silicon runner: the app is built for arm64
-    env:
-      VERSION: 0.1.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
+
+      # Date-based versions: the app shows YYYY.M.D (build = run number); the release/tag is vYYYY.MM.DD-<run>.
+      - name: Version
+        run: |
+          echo "APP_VERSION=$(date -u +%Y.%-m.%-d)" >> "$GITHUB_ENV"
+          echo "VERSION=$(date -u +%Y.%m.%d)-${{ github.run_number }}" >> "$GITHUB_ENV"
 
       - name: Rust toolchain
         run: |
@@ -45,7 +49,7 @@ jobs:
 
       - name: Build app
         env:
-          LANLOOM_VERSION: ${{ env.VERSION }}
+          LANLOOM_VERSION: ${{ env.APP_VERSION }}
           LANLOOM_BUILD_NUMBER: ${{ github.run_number }}
         run: scripts/make-app.sh
 
@@ -60,7 +64,7 @@ jobs:
           # sanity: the packed app is intact and carries this version
           MNT="$(hdiutil attach -nobrowse -readonly "Lanloom-$VERSION.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')"
           codesign --verify --deep --strict "$MNT/Lanloom.app"
-          test "$(defaults read "$MNT/Lanloom.app/Contents/Info.plist" CFBundleShortVersionString)" = "$VERSION"
+          test "$(defaults read "$MNT/Lanloom.app/Contents/Info.plist" CFBundleShortVersionString)" = "$APP_VERSION"
           lipo -archs "$MNT/Lanloom.app/Contents/MacOS/Lanloom"
           hdiutil detach "$MNT"
           shasum -a 256 "Lanloom-$VERSION.dmg" | tee "Lanloom-$VERSION.dmg.sha256"
