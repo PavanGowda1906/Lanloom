@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 nusb = { version = "0.2.9", features = ["tokio"] }
 futures-core.workspace = true
 system-configuration = "0.6"
+system-configuration-sys = "0.6"
 core-foundation = "0.9"
 
 [lints]

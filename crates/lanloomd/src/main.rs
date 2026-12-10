@@ -107,6 +107,27 @@ async fn main() -> std::process::ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Keep ctl.sock owned by the console user (bound as root's when the broker starts before login, e.g. at boot).
+    let ctl_path = cfg.ipc.ctl_socket.clone();
+    tokio::spawn(async move {
+        use std::os::unix::fs::MetadataExt;
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut warned = None;
+        loop {
+            tick.tick().await;
+            let Ok(m) = std::fs::metadata(&ctl_path) else { continue };
+            if let Some(uid) = lanloomd::ctl_owner_update(m.uid(), console_uid()) {
+                match lanloomd::chown_path(&ctl_path, uid) {
+                    Ok(()) => tracing::info!("control socket handed to console user uid {uid}"),
+                    Err(e) if warned != Some(uid) => {
+                        warned = Some(uid);
+                        tracing::warn!("chown {ctl_path} to uid {uid}: {e}");
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    });
     tokio::spawn(serve(ctl, ServerCtx { readonly: false, auth: Arc::clone(&auth), core: core_tx.clone(), events: events.clone() }));
     tokio::spawn(serve(status, ServerCtx { readonly: true, auth, core: core_tx, events: events.clone() }));
 

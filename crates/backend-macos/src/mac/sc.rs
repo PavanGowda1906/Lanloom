@@ -7,14 +7,31 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use platform::UplinkSpec;
-use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
+use system_configuration::dynamic_store::SCDynamicStore;
 
 pub const SERVICE_ID: &str = "dev.lanloom";
 const IPV4: &str = "State:/Network/Service/dev.lanloom/IPv4";
 const DNS: &str = "State:/Network/Service/dev.lanloom/DNS";
 
-fn store() -> SCDynamicStore {
-    SCDynamicStoreBuilder::new("lanloom").build()
+/// None when configd does not answer (early boot, shutdown). `SCDynamicStoreBuilder::build` panics there instead,
+/// which cut the broker's teardown short at shutdown ("Attempted to create a NULL object").
+fn store() -> Option<SCDynamicStore> {
+    let name = CFString::new("lanloom");
+    // SAFETY: a null callout/context is allowed (no notifications); the result follows the create rule.
+    let r = unsafe {
+        system_configuration_sys::dynamic_store::SCDynamicStoreCreate(
+            std::ptr::null(),
+            name.as_concrete_TypeRef(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    if r.is_null() {
+        tracing::warn!("SCDynamicStore unavailable (configd not answering)");
+        return None;
+    }
+    // SAFETY: non-null, owned (+1) reference from a Create function.
+    Some(unsafe { SCDynamicStore::wrap_under_create_rule(r) })
 }
 
 fn s(v: &str) -> CFType {
@@ -47,24 +64,24 @@ pub fn publish_uplink(spec: &UplinkSpec) -> bool {
         ipv4.push(("OverridePrimary", CFNumber::from(1i32).as_CFType()));
     }
     let dns: Vec<String> = spec.dns.iter().map(ToString::to_string).collect();
-    let st = store();
+    let Some(st) = store() else { return false };
     st.set(IPV4, dict(ipv4)) && st.set(DNS, dict(vec![("ServerAddresses", arr(&dns))]))
 }
 
 pub fn withdraw_uplink() -> bool {
-    let st = store();
+    let Some(st) = store() else { return false };
     let a = st.remove(IPV4);
     let b = st.remove(DNS);
     a || b
 }
 
 pub fn uplink_present() -> bool {
-    store().get(IPV4).is_some()
+    store().is_some_and(|st| st.get(IPV4).is_some())
 }
 
 /// (PrimaryService, PrimaryInterface) from `State:/Network/Global/IPv4`.
 pub fn primary() -> Option<(String, String)> {
-    let v = store().get("State:/Network/Global/IPv4")?;
+    let v = store()?.get("State:/Network/Global/IPv4")?;
     let d = v.downcast_into::<CFDictionary>()?;
     let get = |k: &str| -> Option<String> {
         let key = CFString::new(k);

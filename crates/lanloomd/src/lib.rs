@@ -114,13 +114,30 @@ pub fn bind_socket(path: &str, mode: u32, owner_uid: Option<u32>) -> std::io::Re
     let l = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     if let Some(uid) = owner_uid {
-        let c = std::ffi::CString::new(path).map_err(std::io::Error::other)?;
-        // SAFETY: chown(2) on a path we just created.
-        if unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        chown_path(path, uid)?;
     }
     Ok(l)
+}
+
+/// Give `path` to `uid` (group unchanged).
+pub fn chown_path(path: &str, uid: u32) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(path).map_err(std::io::Error::other)?;
+    // SAFETY: chown(2) on a NUL-terminated path; u32::MAX (-1) leaves the group as is.
+    if unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The control socket (0600) must belong to whoever is at the console. At boot launchd starts the broker before
+/// anyone logs in, while loginwindow (root) owns /dev/console, so it is bound as root's and the app is refused
+/// (EACCES) until it changes hands. Returns the uid to give it to, or None to leave it: nobody logged in yet
+/// (console is root or unknown), or it already belongs to the console user. Fast user switching moves it too.
+pub fn ctl_owner_update(current_owner: u32, console: Option<u32>) -> Option<u32> {
+    match console {
+        Some(c) if c != 0 && c != current_owner => Some(c),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +151,16 @@ mod tests {
         assert!(!should_revert_power(false, false), "not ours: never touch disablesleep");
         assert!(!should_revert_power(false, true));
         assert!(!broker_alive("/nonexistent/lanloom/status.sock"));
+    }
+
+    #[test]
+    fn ctl_socket_follows_the_console_user_once_someone_logs_in() {
+        assert_eq!(ctl_owner_update(0, Some(0)), None, "login window: wait");
+        assert_eq!(ctl_owner_update(0, None), None, "no console: leave it");
+        assert_eq!(ctl_owner_update(0, Some(501)), Some(501), "bound at boot as root: hand it to the user");
+        assert_eq!(ctl_owner_update(501, Some(501)), None, "already theirs");
+        assert_eq!(ctl_owner_update(501, Some(502)), Some(502), "fast user switching");
+        assert_eq!(ctl_owner_update(501, Some(0)), None, "logged out: keep it (mutations re-check the console uid)");
     }
 
     #[test]

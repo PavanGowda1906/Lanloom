@@ -50,6 +50,7 @@ dependencies = [
  "serde",
  "serde_json",
  "system-configuration",
+ "system-configuration-sys",
  "thiserror",
  "tokio",
  "tracing",

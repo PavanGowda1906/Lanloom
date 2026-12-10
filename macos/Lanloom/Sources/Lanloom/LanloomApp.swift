@@ -105,6 +105,7 @@ struct MenuContent: View {
 
     /// The one-line answer to "is it working?".
     private var headline: String {
+        if !model.connected && model.brokerRefusing { return "◐ Lanloom is running but locked to another account" }
         guard model.connected, let s else { return "○ Lanloom isn't running" }
         if !s.enabled { return "○ Lanloom — routing is off" }
         let kinds = Set(s.faults.map(\.kind))

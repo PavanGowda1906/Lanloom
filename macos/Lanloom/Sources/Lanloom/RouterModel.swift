@@ -10,6 +10,8 @@ final class RouterModel: ObservableObject {
 
     @Published var status: Status?
     @Published var connected = false
+    /// The service is running (status socket answers) but the control socket refuses this account.
+    @Published var brokerRefusing = false
     @Published var lastError: String?
     /// An Internet Sharing change is being applied (it restarts sharing, ~10 s).
     @Published var sharingBusy = false
@@ -105,7 +107,16 @@ final class RouterModel: ObservableObject {
     func connect() {
         io.async { [weak self] in
             guard let c = IPCConnection(path: Self.ctlPath) else {
-                DispatchQueue.main.async { self?.connected = false; self?.lastError = "Broker not running (\(Self.ctlPath))" }
+                // The read-only socket answering means the service is up but refuses this account (e.g. it is
+                // still bound as root's from before login); the broker hands it over by itself within seconds.
+                let up = IPCConnection(path: Self.statusPath) != nil
+                DispatchQueue.main.async {
+                    self?.connected = false
+                    self?.brokerRefusing = up
+                    self?.lastError = up
+                        ? "Lanloom's service is running but won't accept this account yet. If this doesn't clear in a few seconds, run: sudo launchctl kickstart -k system/dev.lanloom.broker"
+                        : "Broker not running (\(Self.ctlPath))"
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.connect() }
                 return
             }
@@ -115,6 +126,7 @@ final class RouterModel: ObservableObject {
                 guard let self else { return }
                 self.control = c
                 self.connected = true
+                self.brokerRefusing = false
                 if case .error(_, let m) = lease { self.lastError = m } else { self.lastError = nil }
                 self.startHeartbeat()
                 self.subscribe()
