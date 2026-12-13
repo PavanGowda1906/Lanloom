@@ -10,8 +10,10 @@ Lanloom turns a Mac into a router whose internet comes from an Android phone ove
   where the internet comes from, which ports it is shared to), connected devices (rename, block), live speed and data
   used, a speed test, hotspot settings, Lid-Closed Mode and notifications.
 
-> **Status:** v1, macOS only, tested on Apple Silicon. Linux and Windows backends are stubs. Builds published on
-> GitHub Releases are **ad-hoc signed and not notarized** (see [Install](#install)).
+> **Status:** v1 on macOS, tested on Apple Silicon. **Linux** has a backend and a command-line client (see
+> [Linux](#linux)); it is new and its hotspot path has not been through the long live tests the Mac has. The
+> Windows backend is a stub. Builds published on GitHub Releases are macOS only, **ad-hoc signed and not
+> notarized** (see [Install](#install)).
 
 ---
 
@@ -180,11 +182,79 @@ of `deploy/config.example.toml` when it exists. Everything else is set from the 
 
 ### Releases
 
+`.github/workflows/ci.yml` checks every pull request on Linux and macOS: tests, clippy, the scripts and the Linux
+window, the Linux backend against the real `ip` / `nft` in a network namespace, and a build of the Mac app.
+
 `.github/workflows/release.yml` runs on every push to `main` (Markdown-only changes are skipped): it runs the
 tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build number = run number), packs
-`Lanloom-YYYY.MM.DD-<run>.dmg` and publishes it as a GitHub Release tagged `vYYYY.MM.DD-<run>`.
+`Lanloom-YYYY.MM.DD-<run>.dmg` and publishes it as a GitHub Release tagged `vYYYY.MM.DD-<run>`. A second job then
+tests and builds the Linux programs and adds `lanloom-linux-x86_64-YYYY.MM.DD-<run>.tar.gz` to that release.
 
 ---
+
+## Linux
+
+On Linux the kernel already has the phone's driver (`rndis_host`) and the system's network manager already puts
+the machine online through the phone. Lanloom adds the router part: a Wi-Fi hotspot and/or Ethernet ports sharing
+that connection, with the same broker, DNS forwarder, device list, blocking and data counters as on the Mac.
+In place of the menu-bar app there is a window, `lanloom-panel` (GTK 4 + libadwaita), and `lanloomctl` for the
+terminal; both do the same things.
+
+```
+Android phone ══ USB (RNDIS) ══▶ kernel rndis_host ──▶ enpXsYuZ (address from the phone, by NetworkManager)
+                                                           │
+ hotspot / Ethernet clients ──▶ lanloom0 (bridge: hostapd + wired ports, DHCP by dnsmasq)
+                                      └──▶ nftables NAT (table ip lanloom) ──▶ phone ──▶ mobile data
+```
+
+**Needs:** systemd, `iproute2`, `nftables`, and for the hotspot `iw`, `hostapd` and `dnsmasq`; NetworkManager or
+systemd-networkd doing DHCP on the phone's interface (the default on desktop distributions); Rust to build.
+
+```sh
+scripts/install-linux.sh          # as yourself; builds, installs a systemd service (lanloom.service), starts it
+lanloomctl status
+lanloomctl hotspot --ssid "My hotspot" --password-stdin      # type the password, Enter
+lanloomctl ports                                             # what can be shared to
+lanloomctl sharing on wlan0 enp3s0                           # hotspot on wlan0, and the Ethernet port enp3s0
+lanloomctl devices          # also: block/unblock <mac>, name <mac> <name>, source auto|phone|wifi, on, off
+```
+
+The installer adds **Lanloom** to the applications menu (a desktop entry under `/usr/local/share`, with the
+desktop theme's stock hotspot icon: the Linux app carries no logo or artwork of its own), so
+the window opens from your launcher like any other app; nothing has to be started from a terminal. If the service
+is stopped, the window offers to start it (the desktop's password dialog asks). It shows the same live: routing switch, phone and speed,
+a switch per port to share to, hotspot name / password / channel / security, devices (rename, block), and what
+needs attention. It needs `python3-gobject`, GTK 4 and libadwaita 1.5 or newer.
+
+Without building: every release has `lanloom-linux-x86_64-<version>.tar.gz` with the built programs; unpack it
+and run its `scripts/install-linux.sh` (same script; it uses the programs in `bin/` instead of compiling).
+
+Uninstall with `scripts/install-linux.sh --uninstall`. Logs: `journalctl -u lanloom`.
+
+**What it touches:** a bridge `lanloom0` and a virtual Wi-Fi interface `lanloomap0` (both exist only while routing
+is on); its own nftables table `ip lanloom` (no other table is read or changed); one extra default route with
+metric 20 out of the phone's interface; `net.ipv4.ip_forward` (put back on stop); NetworkManager is told to leave
+those two interfaces and the shared Ethernet ports alone; with firewalld, the bridge joins the runtime `trusted`
+zone; with Docker, the LAN subnet is allowed in Docker's `DOCKER-USER` chain (Docker's forward policy drops it
+otherwise). All of it is journaled in `/var/lib/lanloom` and undone on stop, and after a crash at the next start.
+The machine's own DNS settings are not changed.
+
+**Good to know**
+
+- The hotspot runs on a second, virtual interface of the Wi-Fi adapter, so the machine can stay connected to a
+  Wi-Fi network. Adapters have one radio: while it is connected, the hotspot uses that network's channel (the
+  channel you set is used when it is not connected); a 6 GHz connection cannot be shared.
+- Who may control it: root, and the user logged in at the machine's own screen (logind's active session on
+  seat0). There is no code-signature check on Linux: any program that user runs can ask, as with NetworkManager.
+  Over SSH, use `sudo lanloomctl`.
+- If another resolver holds port 53 on all addresses, the forwarder uses port 5354 and LAN queries to port 53 are
+  redirected to it.
+- Lid-Closed Mode and staying awake use `systemd-inhibit` locks that end when the service ends.
+- Not on Linux, because they have nothing to act on there: the AirDrop pause, the Full Disk Access step and
+  the pf restore button.
+
+To try the system side without root or a phone: `crates/backend-linux/examples/netns_probe.rs` runs the backend
+against the real `ip`, `bridge` and `nft` inside a throw-away network namespace.
 
 ## Tips
 
@@ -216,12 +286,14 @@ tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build
 | `crates/router-core` | config, settings, reconciler, supervisor, IPC schema, devices, usage, notifications |
 | `crates/backend-macos` | macOS implementation, including the userspace RNDIS phone link |
 | `crates/net-services` | DNS forwarder and local `.lan` zone |
-| `crates/lanloomd` | root broker |
+| `crates/lanloomd` | root broker, and `lanloomctl` (command-line client) |
 | `crates/lanloom-dataplane` | unprivileged data plane |
-| `crates/backend-fake`, `-linux`, `-windows` | test backend and stubs |
+| `crates/backend-linux` | Linux implementation (kernel RNDIS interface, bridge + hostapd + dnsmasq, nftables) |
+| `crates/backend-fake`, `-windows` | test backend and stub |
 | `macos/Lanloom` | SwiftUI menu-bar app |
 | `scripts` | build, install, live test and diagnostics |
-| `deploy` | example config and daemon plists |
+| `linux` | the Linux window (`lanloom-panel`) and its desktop entry |
+| `deploy` | example configs, daemon plists, systemd unit |
 
 ## License
 

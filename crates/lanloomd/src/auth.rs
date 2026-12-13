@@ -37,7 +37,15 @@ pub fn peer_uid(fd: RawFd) -> Option<u32> {
     (r == 0).then_some(cred.uid)
 }
 
+/// uid of the user at the console: the active session on seat0, as logind publishes it. `None` on a machine
+/// nobody is logged in to locally (a headless server): then only root controls the router.
+#[cfg(target_os = "linux")]
+pub fn console_uid() -> Option<u32> {
+    backend_linux::sysfs::Sys::default().console_uid()
+}
+
 /// uid of the console (logged-in GUI) user = owner of /dev/console.
+#[cfg(not(target_os = "linux"))]
 pub fn console_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/dev/console").ok().map(|m| m.uid())
@@ -112,6 +120,21 @@ pub mod mac {
         fn may_read_all(&self, p: &Peer) -> bool {
             p.uid == 0 || Some(p.uid) == console_uid()
         }
+    }
+}
+
+/// Linux: root and the user at the console may control the router (what polkit calls the active local user).
+/// There is no code signature to check; any program that user runs can ask, as it can with NetworkManager.
+#[cfg(target_os = "linux")]
+pub struct ConsoleAuthorizer;
+
+#[cfg(target_os = "linux")]
+impl Authorizer for ConsoleAuthorizer {
+    fn identify(&self, fd: RawFd) -> Option<Peer> {
+        peer_uid(fd).map(|uid| Peer { uid, signature_ok: false })
+    }
+    fn may_mutate(&self, p: &Peer) -> bool {
+        p.uid == 0 || Some(p.uid) == console_uid()
     }
 }
 

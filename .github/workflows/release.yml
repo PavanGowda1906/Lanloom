@@ -18,14 +18,19 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15   # Apple Silicon runner: the app is built for arm64
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Date-based versions: the app shows YYYY.M.D (build = run number); the release/tag is vYYYY.MM.DD-<run>.
       - name: Version
+        id: version
         run: |
           echo "APP_VERSION=$(date -u +%Y.%-m.%-d)" >> "$GITHUB_ENV"
-          echo "VERSION=$(date -u +%Y.%m.%d)-${{ github.run_number }}" >> "$GITHUB_ENV"
+          VERSION="$(date -u +%Y.%m.%d)-${{ github.run_number }}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Rust toolchain
         run: |
@@ -76,3 +81,42 @@ jobs:
           gh release create "v$VERSION" "Lanloom-$VERSION.dmg" "Lanloom-$VERSION.dmg.sha256" \
             --target "$GITHUB_SHA" --title "Lanloom $VERSION" --generate-notes \
             --notes "Ad-hoc signed build (not notarized). First open: right-click › Open, or \`xattr -dr com.apple.quarantine /Applications/Lanloom.app\`. See the README for setup."
+
+  # The Linux programs, added to the release the job above created (same version).
+  linux:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked -p lanloomd -p lanloom-dataplane
+
+      - name: Package
+        run: |
+          set -eu
+          NAME="lanloom-linux-x86_64-$VERSION"
+          mkdir -p "$NAME/bin" "$NAME/scripts" "$NAME/deploy"
+          cp target/release/lanloomd target/release/lanloom-dataplane target/release/lanloomctl "$NAME/bin/"
+          cp scripts/install-linux.sh "$NAME/scripts/"
+          cp deploy/lanloom.service deploy/config.linux.example.toml "$NAME/deploy/"
+          cp -r linux "$NAME/linux"
+          cp LICENSE README.md "$NAME/"
+          "$NAME/bin/lanloomctl" help > /dev/null
+          tar -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$VERSION" "lanloom-linux-x86_64-$VERSION.tar.gz" "lanloom-linux-x86_64-$VERSION.tar.gz.sha256"

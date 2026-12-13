@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 /// Security modes offered (Internet Sharing's own strings).
+#[cfg(not(target_os = "linux"))]
 pub const SECURITY: [&str; 2] = ["WPA2/WPA3 Personal", "WPA3 Personal"];
+/// Linux (hostapd): plain WPA2 as well, the one every Wi-Fi driver can host.
+#[cfg(target_os = "linux")]
+pub const SECURITY: [&str; 3] = ["WPA2 Personal", "WPA2/WPA3 Personal", "WPA3 Personal"];
 /// Channels offered: 2.4 GHz 1–11 and the common non-DFS 5 GHz ones.
 pub const CHANNELS: [u32; 19] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 36, 40, 44, 48, 149, 153, 157, 161];
 

@@ -1,4 +1,4 @@
-# Lanloom — Architecture and Design (v1: macOS)
+# Lanloom — Architecture and Design (v1: macOS; Linux backend: §2.6)
 
 This is the design reference that code comments point to (`PLAN.md §2.5`, `O-R4`, `§7 Q3`, …). Section numbers
 are stable: a section that no longer applies is kept as a short stub so those references still resolve.
@@ -69,10 +69,10 @@ Lanloom/
 │   ├── net-services/       # DNS forwarder + cache + local `.lan` zone (UDP + TCP)
 │   ├── backend-macos/      # mac/: dynamic store, pf anchor, power, hotspot, guarded command runner
 │   │                       # phone_link/: nusb + feth/BPF userspace RNDIS, DHCP/ARP engine (§2.5)
-│   ├── backend-linux/      # stub (M9)
+│   ├── backend-linux/      # Linux: inbox RNDIS interface, own bridge + hostapd + dnsmasq, nftables (§2.6)
 │   ├── backend-windows/    # stub (M10)
 │   ├── backend-fake/       # scriptable in-memory backend for supervisor tests
-│   ├── lanloomd/           # root broker: core loop, IPC server, data-plane control, fd passing
+│   ├── lanloomd/           # root broker: core loop, IPC server, data-plane control, fd passing; lanloomctl (CLI)
 │   └── lanloom-dataplane/  # unprivileged data plane (DNS + phone-link engine)
 ├── macos/Lanloom/          # SwiftUI MenuBarExtra app
 ├── deploy/                 # config.example.toml, LaunchDaemon plist templates
@@ -117,16 +117,16 @@ default methods so stub backends keep compiling.
 
 ### 2.4 How each platform maps
 
-| Capability | macOS (v1) | Linux (M9) | Windows (M10) |
+| Capability | macOS (v1) | Linux (§2.6) | Windows (M10) |
 |---|---|---|---|
-| events | `SCDynamicStore`, `SCPreferences`, IOKit power / clamshell / battery | rtnetlink, logind, UPower | IP helper notifications, power settings |
-| phone link | userspace RNDIS: `nusb` + `feth` + BPF (§2.5) | inbox `rndis_host` netdev, found by USB serial | inbox RNDIS adapter, found by PnP serial |
-| uplink | dynamic-store service `dev.lanloom` with `OverridePrimary` at `feth0`; with the Wi-Fi source, the Mac's own Wi-Fi service stays primary | default route + resolved per-link DNS | route + interface metric |
-| sharing control | `com.apple.nat` `NAT.Enabled` / `SharingDevices` via SCPreferences, one restart per change | own bridge membership | hotspot on/off |
-| LAN | supervise Internet Sharing (`bridge100`); add wired ports to its bridge | own bridge + hostapd | Mobile Hotspot supervision |
-| firewall | anchor `com.apple/400.lanloom`, reference-counted `pfctl -E` / `-X` | own `nft` table | WFP sub-layer |
-| power | IOPM assertion; lid mode = `pmset disablesleep`, journaled | logind inhibitors | `SetThreadExecutionState`, powercfg |
-| privilege | `SMAppService.daemon`, or an admin-installed LaunchDaemon (§5.2) | systemd unit + polkit | Windows service + pipe DACL |
+| events | `SCDynamicStore`, `SCPreferences`, IOKit power / clamshell / battery | 2 s poll of `/sys` + `/proc` (interfaces, default routes, USB, battery, wake by clock jump) | IP helper notifications, power settings |
+| phone link | userspace RNDIS: `nusb` + `feth` + BPF (§2.5) | inbox `rndis_host` netdev, found by USB serial in sysfs; addressed by the system's network manager | inbox RNDIS adapter, found by PnP serial |
+| uplink | dynamic-store service `dev.lanloom` with `OverridePrimary` at `feth0`; with the Wi-Fi source, the Mac's own Wi-Fi service stays primary | one extra default route (metric 20) out of the phone's interface; host DNS left to the system | route + interface metric |
+| sharing control | `com.apple.nat` `NAT.Enabled` / `SharingDevices` via SCPreferences, one restart per change | own `sharing.json` (on/off, ports, hotspot settings), LAN restarted once per change | hotspot on/off |
+| LAN | supervise Internet Sharing (`bridge100`); add wired ports to its bridge | own bridge `lanloom0`: hostapd on a virtual AP interface, wired ports, dnsmasq (DHCP only) | Mobile Hotspot supervision |
+| firewall | anchor `com.apple/400.lanloom`, reference-counted `pfctl -E` / `-X` | own table `ip lanloom`; bridge in firewalld's runtime `trusted` zone; LAN subnets in Docker's `DOCKER-USER` | WFP sub-layer |
+| power | IOPM assertion; lid mode = `pmset disablesleep`, journaled | `systemd-inhibit` locks (idle; lid switch) tied to the broker's lifetime | `SetThreadExecutionState`, powercfg |
+| privilege | `SMAppService.daemon`, or an admin-installed LaunchDaemon (§5.2) | systemd unit; control by root and the user at the console (logind seat0) | Windows service + pipe DACL |
 
 ### 2.5 Phone link (macOS: userspace RNDIS)
 
@@ -159,6 +159,44 @@ plug-in and is supported inbox on Linux and Windows. The design follows TetherKi
 
 **Automatic phone choice:** with `usb_serial` empty, the first phone with tethering on is used (never a
 `never_use` serial), and Lanloom switches when that phone is unplugged and another one is tethering.
+
+### 2.6 Linux backend
+
+Same core, reconciler, IPC and data plane; `backend-linux` maps the trait onto standard tools, each call through an
+allow-list guard (`cmd::Guard`, the counterpart of the macOS one): `ip`, `bridge`, `iw`, `nft`, `nmcli device set
+… managed`, `firewall-cmd` (runtime `trusted` zone, our bridge only), `iptables` (`DOCKER-USER` only), and the
+long-running `hostapd`, `dnsmasq` (`--port=0`) and `systemd-inhibit`.
+
+- **Phone link.** `usb_phones` reads sysfs (serial, interface classes, the driver's net interface): nothing is
+  opened (O-R1). `open_phone_link` watches that interface: address from `ip`, gateway from the main table's default
+  route, DNS from `resolvectl` (else the gateway). States follow §2.5: `Holding` through a blink for
+  `hold_grace_secs`, `readdressed` when the address changed. A phone that comes back under another interface name
+  ends the link so the supervisor opens a fresh one. There is no engine (`NoEngine`), so the data plane only
+  serves DNS.
+- **Carrier = the LAN.** There is no upstream placeholder. `ensure_carrier` brings the LAN up (bridge, DHCP, wired
+  ports, hotspot) and `disable_carrier` removes it, so the existing Start/Stop order applies unchanged. A port that
+  cannot be shared (hostapd refused, the port carries the internet) is a `MemberMissing` fault with the
+  rate-limited repair, and never keeps the other ports down.
+- **Hotspot.** A virtual `__ap` interface on the Wi-Fi radio (locally administered MAC), bridged by hostapd. While
+  the Wi-Fi is connected the hotspot must use that network's channel (one radio); 6 GHz is refused. On stop the
+  interface is deleted only when the Wi-Fi is not connected (deleting it stalls the connection on rtw89).
+  The name goes into the configuration in hex (`ssid2`), the password is validated as one printable line; the
+  file and `sharing.json` are root-only.
+- **Firewall.** `nft::generate` produces the whole table and loads it atomically: masquerade out of the source,
+  drops for the phone's subnet, the loop guard and blocked devices, no forwarding from the LAN to the machine's
+  other networks, an MSS clamp, the DNS redirect when the forwarder is on the fallback port, and the shield
+  (LAN → this machine: DNS only, unless allowed). A drop in our table is final; accepts in other tables are
+  arranged where those live (firewalld zone, `DOCKER-USER`).
+- **Crash safety.** Journals in the state directory: `lan.journal` (bridged ports, helper pids), `uplink.journal`,
+  `forwarding.journal`, `firewall.journal`, `docker.journal`. `recover_from_crash` ends left-over helpers (pid and
+  program name must match), removes the bridge, table and route, and restores forwarding. The inhibitor locks
+  need no journal: the helper reads from a pipe the broker holds.
+- **Clients.** `lanloomctl` (in the `lanloomd` crate) and `linux/lanloom-panel` (Python, GTK 4 + libadwaita):
+  both speak the §5.1 protocol on the control socket; the panel subscribes for pushed status.
+- **IPC.** uid check only (`SO_PEERCRED`): root and logind's active seat0 user (§5.1 has no code signature here).
+- **Verified:** unit tests against scripted commands and a made-up `/sys`; the real `ip` / `bridge` / `nft` and the
+  whole broker + `lanloomctl` in an unprivileged network namespace (`examples/netns_probe.rs`). **Not yet verified
+  live:** hostapd on real radios, a phone through blink/re-address, firewalld and Docker coexistence, soak.
 
 ---
 
@@ -299,7 +337,7 @@ journal if the broker is not running.
 | M6 | Power: stay awake, lid-closed mode | done |
 | M7 | Reconciliation hardening, soak | ongoing |
 | M8 | Migration off a previous tethering setup | machine-specific (stub) |
-| M9 | Linux backend | planned |
+| M9 | Linux backend + `lanloomctl` (§2.6) | implemented; live tests with a phone and a hotspot pending |
 | M10 | Windows backend | planned |
 
 Test IDs in comments (`T0.x`, `T-R0`, `T-R3`, …) name live verification steps from development; their outcomes

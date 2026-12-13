@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Lanloom panel for Linux: what the menu-bar app is on macOS. GTK4 + libadwaita.
+
+Talks to the broker (lanloomd) over its control socket with the same protocol as the Mac app and lanloomctl:
+u32 little-endian length + JSON (PLAN.md §5.1). No root needed: the socket belongs to the user at the console.
+
+  lanloom-panel [--socket /run/lanloom/ctl.sock]
+"""
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+APP_ID = "dev.lanloom.Panel"
+CONFIG = "/etc/lanloom/config.toml"
+MAX_FRAME = 64 * 1024
+CHANNELS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 36, 40, 44, 48, 149, 153, 157, 161]
+SECURITY = ["WPA2 Personal", "WPA2/WPA3 Personal", "WPA3 Personal"]
+SOURCES = [("auto", "Automatic"), ("phone", "Phone"), ("wifi", "This computer's Wi-Fi")]
+
+
+# ------------------------------------------------------------------ broker ----
+
+def socket_paths():
+    """(control socket, read-only status socket) from the config file, else the defaults."""
+    ctl, status = "/run/lanloom/ctl.sock", "/run/lanloom/status.sock"
+    try:
+        import tomllib
+        with open(CONFIG, "rb") as f:
+            ipc = tomllib.load(f).get("ipc", {})
+        ctl, status = ipc.get("ctl_socket", ctl), ipc.get("status_socket", status)
+    except (OSError, ValueError, ImportError):
+        pass
+    return ctl, status
+
+
+class BrokerError(Exception):
+    pass
+
+
+def _read_frame(s):
+    def exactly(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = s.recv(n - len(buf))
+            if not chunk:
+                raise BrokerError("The Lanloom service closed the connection.")
+            buf += chunk
+        return buf
+
+    (n,) = struct.unpack("<I", exactly(4))
+    if n > MAX_FRAME:
+        raise BrokerError("Answer too large.")
+    return json.loads(exactly(n))
+
+
+def _send(s, req):
+    body = json.dumps(req).encode()
+    s.sendall(struct.pack("<I", len(body)) + body)
+
+
+class Broker:
+    def __init__(self, ctl, status):
+        self.ctl, self.status = ctl, status
+        self.read_only = False
+
+    def _connect(self, path, timeout):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(path)
+        return s
+
+    def call(self, req):
+        """One request on the control socket; raises BrokerError with the broker's own message."""
+        try:
+            with self._connect(self.ctl, 20) as s:
+                _send(s, req)
+                r = _read_frame(s)
+        except PermissionError:
+            raise BrokerError("Only the user at this computer's screen (or root) can change the router.") from None
+        except OSError as e:
+            raise BrokerError(f"The Lanloom service is not reachable ({e.strerror or e}).") from None
+        if r.get("type") == "error":
+            raise BrokerError(r.get("message", "The request failed."))
+        return r
+
+    def watch(self, on_status):
+        """Forever: subscribe and hand every status to `on_status` (None = service not reachable)."""
+        while True:
+            try:
+                try:
+                    s = self._connect(self.ctl, None)
+                    self.read_only = False
+                except PermissionError:
+                    s = self._connect(self.status, None)  # anyone may read whether the router runs
+                    self.read_only = True
+                with s:
+                    _send(s, {"op": "subscribe"})
+                    while True:
+                        r = _read_frame(s)
+                        if r.get("type") in ("status", "event"):
+                            on_status(r)
+            except (OSError, BrokerError, ValueError):
+                on_status(None)
+                time.sleep(2)
+
+
+# ------------------------------------------------------------------- texts ----
+
+def fault_text(f):
+    kind, detail = f.get("kind", ""), f.get("detail", "")
+    return {
+        "phone_absent": "No phone on USB. Plug it in and switch on USB tethering.",
+        "phone_tethering_off": "The phone's USB tethering is off (phone: Settings › Hotspot & tethering).",
+        "phone_link_holding": "The phone link dropped for a moment; holding on.",
+        "phone_in_use": f"The phone is in use by {detail}.",
+        "sharing_off": "Sharing is off.",
+        "member_missing": f"Not running on the shared network: {detail} (retrying).",
+        "firewall_tampered": "The firewall table was changed by something else; applied again.",
+        "battery_cutoff": "Lid-closed mode ended: battery low.",
+        "thermal_revert": "Lid-closed mode ended: the computer is hot.",
+        "vpn_active": "A VPN owns this computer's route; shared devices still use the phone.",
+        "no_wifi_uplink": "Source is Wi-Fi, but this computer is not connected to a Wi-Fi network.",
+    }.get(kind, str(detail) if detail else kind.replace("_", " "))
+
+
+def informational(f):
+    return f.get("kind") in ("phone_link_holding", "vpn_active", "sharing_off")
+
+
+def rate(bps):
+    return f"{bps / 1e6:.1f} Mbit/s" if bps >= 1e6 else f"{bps / 1e3:.0f} kbit/s"
+
+
+def size(n):
+    if n >= 1e9:
+        return f"{n / 1e9:.2f} GB"
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{n / 1e3:.0f} kB"
+
+
+def state_text(st):
+    name = (st.get("state") or {}).get("state", "off")
+    return {"off": "Off", "starting": "Starting…", "running": "Running", "degraded": "Needs attention",
+            "stopping": "Stopping…"}.get(name, name)
+
+
+# ------------------------------------------------------------------ window ----
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, broker):
+        super().__init__(application=app, title="Lanloom", default_width=560, default_height=800)
+        self.broker = broker
+        self.st = {}
+        self._guard = False  # set while the window itself moves a switch
+        self._sig = {}
+
+        self.toast = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        self.spinner = Adw.Spinner(visible=False)
+        hb.pack_end(self.spinner)
+        repair = Gtk.Button(icon_name="emblem-synchronizing-symbolic", tooltip_text="Apply everything again")
+        repair.connect("clicked", lambda *_: self.send({"op": "repair", "action": "all"}, "Applied again."))
+        hb.pack_start(repair)
+        tv.add_top_bar(hb)
+        self.banner = Adw.Banner(revealed=False)
+        self.banner.connect("button-clicked", self.on_start_service)
+        tv.add_top_bar(self.banner)
+        page = Adw.PreferencesPage()
+        tv.set_content(page)
+        self.toast.set_child(tv)
+        self.set_content(self.toast)
+
+        # ---- router
+        g = Adw.PreferencesGroup(title="Router")
+        page.add(g)
+        self.sw_routing = Adw.SwitchRow(title="Routing", subtitle="Off")
+        self.sw_routing.connect("notify::active", self.on_routing)
+        g.add(self.sw_routing)
+        self.row_phone = Adw.ActionRow(title="Phone", subtitle="Not connected", icon_name="phone-symbolic")
+        g.add(self.row_phone)
+        self.row_net = Adw.ActionRow(title="Internet", subtitle="None", icon_name="network-transmit-receive-symbolic")
+        g.add(self.row_net)
+        self.cb_source = Adw.ComboRow(title="Internet from", model=Gtk.StringList.new([s[1] for s in SOURCES]))
+        self.cb_source.connect("notify::selected", self.on_source)
+        g.add(self.cb_source)
+        self.sw_lid = Adw.SwitchRow(title="Keep running with the lid closed")
+        self.sw_lid.connect("notify::active", self.on_lid)
+        g.add(self.sw_lid)
+
+        # ---- problems
+        self.g_faults = Adw.PreferencesGroup(title="Needs attention", visible=False)
+        page.add(self.g_faults)
+        self.fault_rows = []
+
+        # ---- sharing
+        self.g_ports = Adw.PreferencesGroup(
+            title="Share the internet to",
+            description="Wi-Fi is the hotspot. An Ethernet port gives a cabled device the same network.")
+        page.add(self.g_ports)
+        self.port_rows = []
+
+        # ---- hotspot
+        g = Adw.PreferencesGroup(
+            title="Hotspot",
+            description="While this computer's Wi-Fi is connected, the hotspot uses that network's channel.")
+        page.add(g)
+        self.e_name = Adw.EntryRow(title="Network name")
+        self.e_pass = Adw.PasswordEntryRow(title="New password (8 to 63 characters)")
+        for e in (self.e_name, self.e_pass):
+            e.set_show_apply_button(True)
+            e.connect("apply", self.on_hotspot)
+            g.add(e)
+        self.cb_channel = Adw.ComboRow(title="Channel", model=Gtk.StringList.new([str(c) for c in CHANNELS]))
+        self.cb_security = Adw.ComboRow(title="Security", model=Gtk.StringList.new(SECURITY))
+        for c in (self.cb_channel, self.cb_security):
+            c.connect("notify::selected", self.on_hotspot)
+            g.add(c)
+
+        # ---- devices
+        self.g_devices = Adw.PreferencesGroup(title="Devices")
+        page.add(self.g_devices)
+        self.device_rows = []
+
+        self.update(None)
+
+    # -- helpers --
+    def notify(self, msg):
+        self.toast.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg), timeout=5))
+
+    def send(self, req, done_msg=None):
+        """Run one request off the main thread; errors become a toast and the switches snap back."""
+        self.spinner.set_visible(True)
+
+        def work():
+            try:
+                self.broker.call(req)
+                err = None
+            except BrokerError as e:
+                err = str(e)
+            GLib.idle_add(finish, err)
+
+        def finish(err):
+            self.spinner.set_visible(bool(self.st.get("sharing_applying")))
+            if err:
+                self.notify(err)
+                self._sig.clear()
+                self.update(self.st or None)
+            elif done_msg:
+                self.notify(done_msg)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def quiet(self, fn):
+        self._guard = True
+        try:
+            fn()
+        finally:
+            self._guard = False
+
+    def changed(self, key, value):
+        """True when `value` differs from what was last shown under `key` (rows are rebuilt only then)."""
+        sig = json.dumps(value, sort_keys=True, default=str)
+        if self._sig.get(key) == sig:
+            return False
+        self._sig[key] = sig
+        return True
+
+    def replace_rows(self, group, store, rows):
+        for r in store:
+            group.remove(r)
+        store.clear()
+        for r in rows:
+            group.add(r)
+            store.append(r)
+
+    # -- status → widgets --
+    def update(self, st):
+        if st is None:
+            self.st = {}
+            self.banner.set_title("The Lanloom service is not running.")
+            self.banner.set_button_label("Start")
+            self.banner.set_revealed(True)
+            for w in (self.sw_routing, self.cb_source, self.sw_lid, self.g_ports, self.e_name, self.e_pass,
+                      self.cb_channel, self.cb_security, self.g_devices):
+                w.set_sensitive(False)
+            return
+        self.st = st
+        ro = self.broker.read_only
+        self.banner.set_button_label(None)
+        self.banner.set_title("Read-only: only the user at this computer's screen (or root) can change the router.")
+        self.banner.set_revealed(ro)
+        for w in (self.sw_routing, self.cb_source, self.sw_lid, self.g_ports, self.e_name, self.e_pass,
+                  self.cb_channel, self.cb_security, self.g_devices):
+            w.set_sensitive(not ro)
+        applying = bool(st.get("sharing_applying"))
+        self.spinner.set_visible(applying)
+
+        # router
+        self.quiet(lambda: self.sw_routing.set_active(bool(st.get("enabled"))))
+        self.sw_routing.set_subtitle(state_text(st))
+        self.quiet(lambda: self.sw_lid.set_active(bool(st.get("lid_mode"))))
+        phone, name = st.get("phone"), st.get("phone_name") or "Phone"
+        if phone and phone.get("holding"):
+            sub = f"{name} · link dropped, holding on"
+        elif phone:
+            sub = f"{name} · {phone.get('addr', '')} on {phone.get('ifname', '')}"
+        elif any(not p.get("tethering") for p in st.get("phones", [])):
+            sub = "USB tethering is off"
+        else:
+            sub = "Not connected"
+        self.row_phone.set_subtitle(sub)
+        src = {"phone": "From the phone", "wifi": "From this computer's Wi-Fi"}.get(st.get("active_source"), "None")
+        t = st.get("traffic")
+        if t:
+            src += (f" · ↓ {rate(t.get('mobile_down_bps', 0))} ↑ {rate(t.get('mobile_up_bps', 0))}"
+                    f" · {size(t.get('today_mobile_bytes', 0))} today")
+        self.row_net.set_subtitle(src)
+        settings = st.get("settings") or {}
+        want = settings.get("uplink_source", "auto")
+        idx = next((i for i, s in enumerate(SOURCES) if s[0] == want), 0)
+        self.quiet(lambda: self.cb_source.set_selected(idx))
+        self.cb_source.set_sensitive(not ro and bool(settings))
+
+        # problems
+        faults = [f for f in st.get("faults", []) if not informational(f)]
+        if st.get("sharing_error"):
+            faults.append({"kind": "", "detail": "Sharing: " + st["sharing_error"]})
+        if self.changed("faults", faults):
+            rows = [Adw.ActionRow(title=GLib.markup_escape_text(fault_text(f)), icon_name="dialog-warning-symbolic")
+                    for f in faults]
+            self.replace_rows(self.g_faults, self.fault_rows, rows)
+            self.g_faults.set_visible(bool(rows))
+
+        # sharing
+        on = bool(st.get("sharing_on"))
+        ports = st.get("sharing_ports", [])
+        if self.changed("ports", (on, ports, applying)):
+            rows = []
+            for p in ports:
+                sub = p.get("name", "") + ("" if p.get("present", True) else " · unplugged")
+                r = Adw.SwitchRow(title=p["ifname"], subtitle=sub, active=on and bool(p.get("shared")),
+                                  icon_name="network-wireless-symbolic" if p.get("wifi") else "network-wired-symbolic")
+                r.set_sensitive(not applying)
+                r.connect("notify::active", self.on_port, p["ifname"])
+                rows.append(r)
+            if not rows:
+                rows.append(Adw.ActionRow(title="No Wi-Fi adapter or free Ethernet port found"))
+            self.replace_rows(self.g_ports, self.port_rows, rows)
+
+        # hotspot
+        h = st.get("hotspot")
+        if h and self.changed("hotspot", h):
+            def fill():
+                self.e_name.set_text(h.get("ssid", ""))
+                self.e_pass.set_text("")
+                if h.get("channel") in CHANNELS:
+                    self.cb_channel.set_selected(CHANNELS.index(h["channel"]))
+                if h.get("security") in SECURITY:
+                    self.cb_security.set_selected(SECURITY.index(h["security"]))
+            self.quiet(fill)
+
+        # devices
+        devs = st.get("devices", [])
+        shown = [(d.get("mac"), d.get("name"), d.get("ip"), d.get("online"), d.get("wired"), d.get("blocked")) for d in devs]
+        if self.changed("devices", shown):
+            rows = []
+            for d in devs:
+                bits = [d.get("ip") or "no address", d.get("mac", ""), "cable" if d.get("wired") else "Wi-Fi",
+                        "online" if d.get("online") else "away"]
+                r = Adw.ActionRow(title=GLib.markup_escape_text(d.get("name") or d.get("mac", "")), subtitle=" · ".join(bits))
+                rename = Gtk.Button(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Rename",
+                                    css_classes=["flat"])
+                rename.connect("clicked", self.on_rename, d)
+                r.add_suffix(rename)
+                sw = Gtk.Switch(active=not d.get("blocked"), valign=Gtk.Align.CENTER, tooltip_text="Internet access")
+                sw.connect("notify::active", self.on_block, d.get("mac", ""))
+                r.add_suffix(sw)
+                rows.append(r)
+            if not rows:
+                rows.append(Adw.ActionRow(title="No devices yet"))
+            self.replace_rows(self.g_devices, self.device_rows, rows)
+            self.g_devices.set_description(f"{sum(1 for d in devs if d.get('online'))} online")
+
+    # -- actions --
+    def on_start_service(self, *_):
+        """Start (and enable) the system service; the desktop's own password dialog (polkit) asks if needed."""
+        self.spinner.set_visible(True)
+
+        def work():
+            try:
+                p = subprocess.run(["systemctl", "enable", "--now", "lanloom.service"], capture_output=True, text=True, timeout=120)
+                err = None if p.returncode == 0 else (p.stderr.strip().splitlines() or ["could not start it"])[-1]
+            except (OSError, subprocess.TimeoutExpired) as e:
+                err = str(e)
+            if err and ("not found" in err or "does not exist" in err):
+                err = "Lanloom's service is not installed on this computer yet (scripts/install-linux.sh)."
+            GLib.idle_add(finish, err)
+
+        def finish(err):
+            self.spinner.set_visible(False)
+            if err:
+                self.notify(err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_routing(self, sw, _p):
+        if not self._guard:
+            self.send({"op": "set_enabled", "enabled": sw.get_active()})
+
+    def on_lid(self, sw, _p):
+        if not self._guard:
+            self.send({"op": "set_lid_mode", "enabled": sw.get_active()})
+
+    def on_source(self, cb, _p):
+        settings = self.st.get("settings")
+        if self._guard or not settings:
+            return
+        self.send({"op": "set_settings", "settings": dict(settings, uplink_source=SOURCES[cb.get_selected()][0])})
+
+    def on_port(self, sw, _p, ifname):
+        if self._guard:
+            return
+        on = bool(self.st.get("sharing_on"))
+        ports = {p["ifname"] for p in self.st.get("sharing_ports", []) if on and p.get("shared")}
+        (ports.add if sw.get_active() else ports.discard)(ifname)
+        self.send({"op": "set_sharing", "enabled": bool(ports), "ports": sorted(ports)})
+
+    def on_hotspot(self, *_):
+        if self._guard:
+            return
+        cur = self.st.get("hotspot") or {}
+        password = self.e_pass.get_text()
+        req = {"op": "set_hotspot", "ssid": self.e_name.get_text() or cur.get("ssid", ""),
+               "channel": CHANNELS[self.cb_channel.get_selected()],
+               "security": SECURITY[self.cb_security.get_selected()],
+               "password": password or None}
+        self.send(req, "Hotspot settings saved.")
+
+    def on_block(self, sw, _p, mac):
+        self.send({"op": "set_device_blocked", "mac": mac, "blocked": not sw.get_active()})
+
+    def on_rename(self, _btn, dev):
+        entry = Adw.EntryRow(title="Name (empty = what the device calls itself)", text=dev.get("name", "") if dev.get("custom_name") else "")
+        box = Adw.PreferencesGroup()
+        box.add(entry)
+        dlg = Adw.AlertDialog(heading="Rename device", body=dev.get("mac", ""), extra_child=box)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "Rename")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+
+        def done(_d, resp):
+            if resp == "ok":
+                self.send({"op": "set_device_name", "mac": dev.get("mac", ""), "name": entry.get_text().strip() or None})
+
+        dlg.connect("response", done)
+        dlg.present(self)
+
+
+class App(Adw.Application):
+    def __init__(self, broker):
+        super().__init__(application_id=APP_ID)
+        self.broker = broker
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = Window(self, self.broker)
+            threading.Thread(target=self.broker.watch, args=(lambda st: GLib.idle_add(self.win.update, st),), daemon=True).start()
+        self.win.present()
+
+
+def main(argv):
+    ctl, status = socket_paths()
+    if "--socket" in argv:
+        i = argv.index("--socket")
+        if i + 1 >= len(argv):
+            sys.exit("--socket needs a path")
+        ctl = argv[i + 1]
+        status = os.path.join(os.path.dirname(ctl), "status.sock")
+        del argv[i:i + 2]
+    return App(Broker(ctl, status)).run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

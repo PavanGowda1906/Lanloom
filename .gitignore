@@ -7,3 +7,4 @@ build/
 # your own machine: serials, never_use, … (scripts prefer it over config.example.toml)
 deploy/config.local.toml
 logs/
+__pycache__/
