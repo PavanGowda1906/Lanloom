@@ -145,6 +145,9 @@ pub enum PhoneLinkState {
     Up { ifname: String, addr: Ipv4Addr, prefix: u8, gateway: Ipv4Addr, dns: Vec<Ipv4Addr>, readdressed: bool },
     /// USB gone, interface + address kept (≤ hold_grace).
     Holding { ifname: String, since_unix_ms: u64 },
+    /// The phone is tethering, but another program holds its tethering interface, so the link cannot open
+    /// (`by`: the holder as shown to the user, e.g. "AndroidTether (pid 526)").
+    InUse { by: String },
 }
 
 pub trait PhoneLinkHandle: Send + 'static {
@@ -335,6 +338,9 @@ pub struct NatSpec {
     pub loop_guard: Vec<Ipv4Addr>,
     /// LAN clients the user blocked from the internet (they stay on the hotspot and the LAN).
     pub blocked: Vec<Ipv4Addr>,
+    /// `Some(allowed)`: LAN devices may not open TCP connections to the Mac itself, except DNS and the devices in
+    /// `allowed` (on wired ports). `None`: no such shield.
+    pub mac_shield: Option<Vec<Ipv4Addr>>,
 }
 
 /// Typed, generated rules only; no free-form rule text crosses any boundary.

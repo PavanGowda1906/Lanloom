@@ -317,13 +317,25 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let cidrs = self.sup.lan_cidrs();
         let blocked = router_core::devices::blocked_ips(&self.lan_facts(&cidrs), &self.devices);
         self.sup.set_blocked_ips(blocked);
+        let shield = (!self.sup.config().lan.allow_lan_to_mac)
+            .then(|| router_core::devices::wired_ips(self.sup.lan_clients(), &self.lan_facts(&cidrs)));
+        self.sup.set_mac_shield(shield);
         self.refresh_hotspot().await;
         let held = self.lease.held(now());
         if self.lease_seen && !held {
             tracing::info!("the app stopped heartbeating (menu open, crashed or quit without stopping): routing continues");
         }
         self.lease_seen = held;
-        self.sup.desired.run = self.enabled && !self.stopped;
+        let run = self.enabled && !self.stopped;
+        if run != self.sup.desired.run {
+            tracing::info!(
+                "routing {} (enabled: {}, stopped by the user: {})",
+                if run { "starts" } else { "stops" },
+                self.enabled,
+                self.stopped
+            );
+        }
+        self.sup.desired.run = run;
         self.sup.desired.lid_mode = self.lid;
         self.sup.step().await;
         // The device list was just refreshed: feed its traffic signal to presence before publishing, so a device
@@ -530,6 +542,9 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 self.persist_stopped();
             }),
             Request::SetEnabled { enabled } => {
+                if self.enabled != enabled {
+                    tracing::info!("routing switched {} from the menu", if enabled { "on" } else { "off" });
+                }
                 self.enabled = enabled;
                 self.persist_enabled();
                 Ok(())
@@ -634,6 +649,12 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             return Err((ErrorCode::BadRequest, format!("{} is on the never-use list.", new.usb_serial)));
         }
         let old = router_core::settings::Settings::from_config(self.sup.config(), self.data_warning_mb);
+        if new.wired_ports != old.wired_ports {
+            let real: Vec<(String, String)> =
+                self.sup.backend().ethernet_ports().into_iter().map(|p| (p.ifname, p.service)).collect();
+            router_core::settings::check_new_wired_ports(&old.wired_ports, &new.wired_ports, &real)
+                .map_err(|e| (ErrorCode::BadRequest, e))?;
+        }
         let changes = router_core::settings::diff(&old, &new);
         new.save(&self.state_dir.join("settings.json")).map_err(|e| (ErrorCode::Internal, format!("saving settings: {e}")))?;
         self.data_warning_mb = new.daily_data_warning_mb;

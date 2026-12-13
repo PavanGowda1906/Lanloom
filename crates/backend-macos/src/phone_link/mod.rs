@@ -6,6 +6,8 @@ pub mod control;
 pub mod dhcp;
 pub mod engine;
 pub mod link;
+/// Who holds the phone when we cannot claim it (pure naming + a read-only IORegistry lookup on macOS).
+pub mod owner;
 pub mod rndis;
 pub mod wire;
 

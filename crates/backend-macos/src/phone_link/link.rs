@@ -30,6 +30,8 @@ pub enum LinkReport {
     TetheringOff,
     /// No device with the pinned serial.
     Absent,
+    /// The phone is tethering but another program holds its tethering interface (we cannot claim it).
+    InUse { by: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

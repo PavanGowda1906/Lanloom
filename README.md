@@ -83,10 +83,12 @@ scripts/install.sh            # run as yourself, not with sudo; it asks for sudo
 
 The installer:
 
-1. creates a local self-signed code-signing identity, **Lanloom Local Dev**, in your login keychain (once);
-2. builds and signs the app and both daemons with it;
-3. pins that certificate in the broker's config, so only *this* signed app can control the router;
-4. installs `/Applications/Lanloom.app` and `/Library/Application Support/Lanloom/config.toml`;
+1. creates a local self-signed code-signing identity, **Lanloom Local Dev**, once, in a keychain only root can read
+   (`/Library/Application Support/Lanloom/signing`): programs running as you cannot sign with it;
+2. builds the app and both daemons, then signs them with that identity (`sudo codesign`);
+3. pins that certificate in the broker's config, so only programs signed with it can change the router's settings;
+4. installs `/Applications/Lanloom.app` and `/Library/Application Support/Lanloom/config.toml`, owned by root (the
+   service runs as root, so nothing running as you may be able to replace its files);
 5. allows the data plane in the macOS Application Firewall (hotspot clients need its DNS);
 6. registers the background service (approve **Lanloom** in System Settings › General › Login Items when asked;
    if macOS refuses a self-signed service, it installs a LaunchDaemon instead, with your admin password);
@@ -106,8 +108,9 @@ not notarized), so:
    `/Applications/Lanloom.app/Contents/MacOS/Lanloom --daemon register`
 
 Without `install.sh` the broker runs on built-in defaults, where the control socket only checks the app's bundle
-identifier, not a pinned certificate: any program you run as yourself could claim to be Lanloom. Option A is the
-safer install.
+identifier, not a pinned certificate: any program you run as yourself could claim to be Lanloom. The dragged-in app
+is also owned by you, and the service runs as root from inside it, so a program running as you could replace it.
+Option A is the safer install; with Option B at least run `sudo chown -R root:wheel /Applications/Lanloom.app`.
 
 ### First-time setup
 
@@ -120,6 +123,8 @@ safer install.
    `/Library/Application Support/Lanloom/bin/lanloomd` (Option A, LaunchDaemon install) or
    `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd` (Login Items install), switched on. Then restart it:
    `sudo launchctl kickstart -k system/dev.lanloom.broker`. Updates keep the permission (same signing certificate).
+   The installer says when it created a new certificate (first install, or the first after the move to the
+   root-only keychain): then switch the entry off and on (or remove and re-add it) once.
 4. Open Lanloom from the menu bar and switch **Routing** on.
 
 ### Using it
@@ -140,7 +145,7 @@ safer install.
 
 ```sh
 scripts/make-app.sh                    # → build/Lanloom.app (ad-hoc signed)
-SIGN_ID="Lanloom Local Dev" scripts/make-app.sh    # signed with your identity
+SIGN_ID="My Identity" scripts/make-app.sh          # signed with an identity from your keychain (development)
 LANLOOM_VERSION=2026.12.9 scripts/make-app.sh      # set the app version (default: today)
 ```
 
@@ -192,6 +197,13 @@ tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build
   and toggle USB tethering off and on.
 - **"Waiting for the phone" with tethering on:** the phone may be on `phone.never_use` in your config (it is never
   opened then), or another phone is tethering too (pick one in Settings › Phone).
+- **A hotspot device can't reach this Mac** (File Sharing, Screen Sharing, AirPlay to the Mac): by default hotspot
+  devices get the internet, DNS and `.lan` names only. Devices on wired ports (e.g. a server) can always reach the
+  Mac. To let hotspot devices in too: Settings › Privacy › **Hotspot devices may connect to this Mac**.
+- **"The phone is in use by …":** another program on the Mac (for example AndroidTether, or another tethering
+  helper) holds the phone's USB tethering. Only one program can drive the phone; while the other one has it,
+  hotspot devices have no internet. Quit it, or disable it for good with `sudo scripts/retire-legacy.sh` (asks
+  before each change and writes an undo script). Lanloom connects on its own a few seconds after it lets go.
 - **Hotspot Settings… greyed out:** the service has no Full Disk Access (see First-time setup, step 3).
 - **Ethernet speed:** a 100 Mbit/s USB Ethernet adapter caps a wired device near 94 Mbit/s; use a gigabit adapter
   to get the phone's full speed.

@@ -55,6 +55,7 @@ struct Lines {
             return p.holding ? "Phone link: USB blinked, holding…" : "Phone link: \(p.addr) via \(p.gateway)"
         }
         if s.faults.contains(where: { $0.kind == "phone_tethering_off" }) { return "Phone link: USB tethering is off on the phone" }
+        if let f = s.faults.first(where: { $0.kind == "phone_in_use" }) { return "Phone link: in use by \(f.detail ?? "another app")" }
         if s.faults.contains(where: { $0.kind == "phone_absent" }) { return "Phone link: phone not connected" }
         return s.enabled ? "Phone link: waiting" : "Phone link: off"
     }
@@ -114,6 +115,9 @@ struct MenuContent: View {
             return kinds.contains("sharing_off") ? "● Wi-Fi internet on this Mac · sharing off" : "● Sharing Wi-Fi internet"
         }
         if kinds.contains("phone_tethering_off") { return "◐ Turn on USB tethering on the phone" }
+        if let f = s.faults.first(where: { $0.kind == "phone_in_use" }) {
+            return "◐ The phone is in use by \(Fault.holderName(f.detail))"
+        }
         if kinds.contains("phone_absent") { return "◐ Waiting for the phone (USB)" }
         if s.phone?.holding == true { return "◐ Phone reconnecting…" }
         if kinds.contains("sharing_off") { return "● Phone internet on this Mac · sharing off" }
@@ -251,7 +255,7 @@ struct SettingsWindow: View {
     @ObservedObject var model: RouterModel
     @State private var s = SettingsView(usb_serial: "", hold_grace_secs: 30, dns_upstreams: [], phone_dns_fallback: true,
                                         lid_cutoff_percent: 20, daily_data_warning_mb: 0, wired_ports: [], local_names: [],
-                                        pause_airdrop: false, uplink_source: "auto")
+                                        pause_airdrop: false, uplink_source: "auto", allow_lan_to_mac: false)
     @State private var newName = ""
     @State private var newIP = ""
     @State private var loaded: SettingsView?
@@ -380,6 +384,12 @@ struct SettingsWindow: View {
                 Toggle("Pause AirDrop while the hotspot is on", isOn: $s.pause_airdrop)
             } header: { Text("Hotspot speed") } footer: {
                 Text("AirDrop shares the Wi-Fi radio with the hotspot and keeps pulling it away from the hotspot's channel. While the hotspot is on, Lanloom switches it off; AirDrop, Handoff, Universal Control and Sidecar come back as soon as the hotspot or routing stops.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Hotspot devices may connect to this Mac", isOn: $s.allow_lan_to_mac)
+            } header: { Text("Privacy") } footer: {
+                Text("Off: devices on the hotspot get the internet, DNS and .lan names, but cannot reach this Mac's File Sharing, Screen Sharing or AirPlay. Devices on wired ports (e.g. a server) always can.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Lid-Closed Mode") {

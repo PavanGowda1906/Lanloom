@@ -136,18 +136,55 @@ pub struct NusbSource {
     last: Option<Presence>,
     /// After a hotplug event the interfaces may register a moment later: rescan fast for a while.
     burst_until: Option<tokio::time::Instant>,
+    /// A failed open/claim: no new attempt before this (kept in `self`, so it holds even if a caller drops `next`).
+    retry_at: Option<tokio::time::Instant>,
+    retry_backoff: Duration,
+    /// The last failure logged at WARN (the same failure repeating is logged at DEBUG).
+    last_failure: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Presence {
     Absent,
     TetheringOff,
+    /// Open/claim refused because another program holds the interface (holder, as shown to the user).
+    InUse(String),
     Failed,
+}
+
+/// Why an open/claim failed.
+enum OpenFail {
+    /// `kIOReturnExclusiveAccess`: someone else has the device or interface.
+    Busy(String),
+    Other(String),
+}
+
+fn open_fail(e: nusb::Error) -> OpenFail {
+    if e.kind() == nusb::ErrorKind::Busy { OpenFail::Busy(e.to_string()) } else { OpenFail::Other(e.to_string()) }
+}
+
+/// Retry spacing after a failed open. Right after a blink the first open often fails while the phone is still
+/// enumerating (live T-R3), so other failures retry fast; a holder that is another program stays for minutes, so busy
+/// retries back off to a few seconds (each attempt opens the device: never hammer it).
+pub const RETRY_OTHER: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
+pub const RETRY_BUSY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(5));
+
+/// Next retry delay: the floor on the first failure of a kind, then doubling up to the cap.
+pub fn next_backoff(prev: Duration, (floor, cap): (Duration, Duration)) -> Duration {
+    if prev < floor { floor } else { (prev * 2).min(cap) }
 }
 
 impl NusbSource {
     pub fn new(serial: impl Into<String>) -> Self {
-        Self { serial: serial.into(), watch: nusb::watch_devices().ok(), last: None, burst_until: None }
+        Self {
+            serial: serial.into(),
+            watch: nusb::watch_devices().ok(),
+            last: None,
+            burst_until: None,
+            retry_at: None,
+            retry_backoff: Duration::ZERO,
+            last_failure: None,
+        }
     }
 
     async fn wait_change(&mut self) {
@@ -158,7 +195,15 @@ impl NusbSource {
             Some(w) => {
                 let ev = std::future::poll_fn(|cx| Pin::new(&mut *w).poll_next(cx));
                 tokio::select! {
-                    _ = ev => self.burst_until = Some(tokio::time::Instant::now() + Duration::from_secs(3)),
+                    ev = ev => {
+                        if ev.is_some() {
+                            self.burst_until = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                        } else {
+                            // The hotplug stream ended: an ended stream is always ready, which would spin this loop.
+                            tracing::warn!("USB hotplug watch ended; rescanning every 2 s");
+                            self.watch = None;
+                        }
+                    }
                     _ = rescan => {}
                 }
             }
@@ -166,10 +211,20 @@ impl NusbSource {
         }
     }
 
-    async fn try_open(&self, info: nusb::DeviceInfo, c: &discover::Candidate) -> io::Result<NusbSession> {
-        let dev = info.open().await.map_err(io_err)?;
-        let comm = dev.claim_interface(c.comm_interface).await.map_err(io_err)?;
-        let data = dev.claim_interface(c.data_interface).await.map_err(io_err)?;
+    /// Log a failure when it starts or changes; the same one repeating goes to DEBUG.
+    fn note_failure(&mut self, msg: String) {
+        if self.last_failure.as_ref() != Some(&msg) {
+            tracing::warn!("{msg}");
+            self.last_failure = Some(msg);
+        } else {
+            tracing::debug!("{msg}");
+        }
+    }
+
+    async fn try_open(&self, info: nusb::DeviceInfo, c: &discover::Candidate) -> Result<NusbSession, OpenFail> {
+        let dev = info.open().await.map_err(open_fail)?;
+        let comm = dev.claim_interface(c.comm_interface).await.map_err(open_fail)?;
+        let data = dev.claim_interface(c.data_interface).await.map_err(open_fail)?;
         let mut notify_ep = None;
         if let Some(d) = comm.descriptor() {
             for e in d.endpoints() {
@@ -185,14 +240,14 @@ impl NusbSource {
                     continue;
                 }
                 if e.address() & 0x80 != 0 {
-                    bulk_in = Some(data.endpoint::<Bulk, In>(e.address()).map_err(io_err)?);
+                    bulk_in = Some(data.endpoint::<Bulk, In>(e.address()).map_err(open_fail)?);
                 } else {
-                    bulk_out = Some(data.endpoint::<Bulk, Out>(e.address()).map_err(io_err)?);
+                    bulk_out = Some(data.endpoint::<Bulk, Out>(e.address()).map_err(open_fail)?);
                 }
             }
         }
         let (Some(bi), Some(bo)) = (bulk_in, bulk_out) else {
-            return Err(io::Error::other("RNDIS data interface without bulk endpoints"));
+            return Err(OpenFail::Other("RNDIS data interface without bulk endpoints".into()));
         };
         Ok(Session {
             ctl: NusbCtl { iface: comm, comm: u16::from(c.comm_interface) },
@@ -208,6 +263,10 @@ impl DeviceSource for NusbSource {
 
     async fn next(&mut self) -> SourceEvent<NusbSession> {
         loop {
+            if let Some(t) = self.retry_at {
+                tokio::time::sleep_until(t).await; // cleared only after the wait: a dropped call keeps the pace
+                self.retry_at = None;
+            }
             let mut presence = Presence::Absent;
             if let Ok(list) = nusb::list_devices().await {
                 for info in list {
@@ -217,16 +276,39 @@ impl DeviceSource for NusbSource {
                         .collect();
                     let ids = (info.vendor_id(), info.product_id(), info.location_id());
                     match discover::classify(&self.serial, info.serial_number(), ids, &ifs) {
-                        Ok(c) => match self.try_open(info, &c).await {
-                            Ok(s) => {
-                                self.last = None;
-                                return SourceEvent::Attached(s);
+                        Ok(c) => {
+                            let entry = info.registry_entry_id();
+                            match self.try_open(info, &c).await {
+                                Ok(s) => {
+                                    if self.last_failure.take().is_some() {
+                                        tracing::info!("opened {} after earlier failures", self.serial);
+                                    }
+                                    self.last = None;
+                                    self.retry_backoff = Duration::ZERO;
+                                    return SourceEvent::Attached(s);
+                                }
+                                Err(OpenFail::Busy(e)) => match super::owner::exclusive_owner(entry, c.comm_interface) {
+                                    // our previous session's handle, still being released: retry fast, blame no one
+                                    Some(h) if h.is_self() => {
+                                        self.note_failure(format!("open/claim {}: still held by our last session ({e})", self.serial));
+                                        presence = Presence::Failed;
+                                    }
+                                    h => {
+                                        let by = h.map(|h| h.shown).unwrap_or_else(|| "another program".to_owned());
+                                        self.note_failure(format!(
+                                            "phone {} is in use by {by} ({e}): it holds the phone's USB tethering, so \
+                                             Lanloom cannot use it; retrying every few seconds",
+                                            self.serial
+                                        ));
+                                        presence = Presence::InUse(by);
+                                    }
+                                },
+                                Err(OpenFail::Other(e)) => {
+                                    self.note_failure(format!("open/claim {}: {e}", self.serial));
+                                    presence = Presence::Failed;
+                                }
                             }
-                            Err(e) => {
-                                tracing::warn!("open/claim {}: {e}", self.serial);
-                                presence = Presence::Failed;
-                            }
-                        },
+                        }
                         Err(Skip::NoRndis) if info.serial_number() == Some(self.serial.as_str()) => {
                             presence = Presence::TetheringOff;
                         }
@@ -234,15 +316,33 @@ impl DeviceSource for NusbSource {
                     }
                 }
             }
-            if self.last != Some(presence) {
-                self.last = Some(presence);
+            let kind = match &presence {
+                Presence::InUse(_) => Some(RETRY_BUSY),
+                Presence::Failed => Some(RETRY_OTHER),
+                Presence::Absent | Presence::TetheringOff => None,
+            };
+            match kind {
+                Some(k) => {
+                    self.retry_backoff = next_backoff(self.retry_backoff, k);
+                    self.retry_at = Some(tokio::time::Instant::now() + self.retry_backoff);
+                }
+                None => {
+                    self.retry_backoff = Duration::ZERO;
+                    self.last_failure = None;
+                }
+            }
+            if self.last.as_ref() != Some(&presence) {
+                self.last = Some(presence.clone());
                 match presence {
                     Presence::Absent => return SourceEvent::Absent,
                     Presence::TetheringOff => return SourceEvent::TetheringOff,
+                    Presence::InUse(by) => return SourceEvent::InUse(by),
                     Presence::Failed => {}
                 }
             }
-            self.wait_change().await;
+            if kind.is_none() {
+                self.wait_change().await;
+            }
         }
     }
 }
@@ -267,4 +367,23 @@ pub async fn probe_claim(serial: &str) -> Result<String, String> {
 /// Blocking helper for probes.
 pub fn block_list() -> Result<Vec<nusb::DeviceInfo>, String> {
     nusb::list_devices().wait().map(|l| l.collect()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_and_stay_bounded() {
+        let mut d = Duration::ZERO;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            d = next_backoff(d, RETRY_BUSY);
+            seen.push(d.as_secs());
+        }
+        assert_eq!(seen, [1, 2, 4, 5, 5, 5]);
+        // switching to a fast-retry failure keeps the current (already slow) pace, never speeds up past the cap
+        assert_eq!(next_backoff(Duration::from_secs(5), RETRY_OTHER), Duration::from_secs(2));
+        assert_eq!(next_backoff(Duration::ZERO, RETRY_OTHER), Duration::from_millis(100));
+    }
 }

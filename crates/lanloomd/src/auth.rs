@@ -13,6 +13,11 @@ pub trait Authorizer: Send + Sync {
     fn identify(&self, fd: RawFd) -> Option<Peer>;
     /// May this peer issue mutating requests?
     fn may_mutate(&self, p: &Peer) -> bool;
+    /// May this peer read the full status (device names and addresses, hotspot name, phone serials, notices)?
+    /// Others get only the router's state (see `Status::redacted`).
+    fn may_read_all(&self, p: &Peer) -> bool {
+        self.may_mutate(p)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -103,6 +108,9 @@ pub mod mac {
         fn may_mutate(&self, p: &Peer) -> bool {
             let user_ok = p.uid == 0 || Some(p.uid) == console_uid();
             user_ok && (p.signature_ok || !self.require_signature)
+        }
+        fn may_read_all(&self, p: &Peer) -> bool {
+            p.uid == 0 || Some(p.uid) == console_uid()
         }
     }
 }

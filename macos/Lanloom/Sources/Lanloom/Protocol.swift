@@ -40,6 +40,7 @@ enum Request {
                 "local_names": s.local_names.map { ["name": $0.name, "ip": $0.ip] },
                 "pause_airdrop": s.pause_airdrop,
                 "uplink_source": s.uplink_source,
+                "allow_lan_to_mac": s.allow_lan_to_mac,
             ] as [String: Any]]
         case .setSharing(let on, let ports): return ["op": "set_sharing", "enabled": on, "ports": ports]
         case .setHotspot(let ssid, let channel, let security, let password):
@@ -80,11 +81,19 @@ struct Fault: Decodable, Hashable {
         }
     }
 
+    /// "AndroidTether (pid 526)" → "AndroidTether" (the name a person knows the app by).
+    static func holderName(_ detail: String?) -> String {
+        guard let d = detail, !d.isEmpty else { return "the other tethering app" }
+        if let r = d.range(of: " (") { return String(d[..<r.lowerBound]) }
+        return d
+    }
+
     var label: String {
         switch kind {
         case "phone_absent": return "Phone not connected"
         case "phone_tethering_off": return "Turn on USB tethering on the phone"
         case "phone_link_holding": return "Phone link blinking (recovering)"
+        case "phone_in_use": return "Quit \(Fault.holderName(detail)): it holds the phone's USB tethering"
         case "carrier_missing": return "TetherSource missing or disabled"
         case "sharing_off": return "Internet Sharing is off"
         case "sharing_needs_reselect": return "Re-select TetherSource in Sharing settings"
@@ -219,6 +228,7 @@ struct SettingsView: Decodable, Hashable {
     var local_names: [LocalNameSetting]
     var pause_airdrop: Bool
     var uplink_source: String // "auto" | "phone" | "wifi"
+    var allow_lan_to_mac: Bool
 }
 
 extension SettingsView {
@@ -226,7 +236,7 @@ extension SettingsView {
     init(from decoder: Decoder) throws {
         enum K: String, CodingKey {
             case usb_serial, hold_grace_secs, dns_upstreams, phone_dns_fallback, lid_cutoff_percent, daily_data_warning_mb
-            case wired_ports, local_names, pause_airdrop, uplink_source
+            case wired_ports, local_names, pause_airdrop, uplink_source, allow_lan_to_mac
         }
         let c = try decoder.container(keyedBy: K.self)
         self.init(
@@ -239,7 +249,8 @@ extension SettingsView {
             wired_ports: try c.decodeIfPresent([WiredPortSetting].self, forKey: .wired_ports) ?? [],
             local_names: try c.decodeIfPresent([LocalNameSetting].self, forKey: .local_names) ?? [],
             pause_airdrop: try c.decodeIfPresent(Bool.self, forKey: .pause_airdrop) ?? false,
-            uplink_source: try c.decodeIfPresent(String.self, forKey: .uplink_source) ?? "auto")
+            uplink_source: try c.decodeIfPresent(String.self, forKey: .uplink_source) ?? "auto",
+            allow_lan_to_mac: try c.decodeIfPresent(Bool.self, forKey: .allow_lan_to_mac) ?? false)
     }
 }
 

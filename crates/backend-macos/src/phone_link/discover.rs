@@ -37,6 +37,8 @@ pub struct Seen {
     pub serial: Option<String>,
     pub product: Option<String>,
     pub has_adb_interface: bool,
+    /// IORegistry entry of the device (to ask who holds it; see `owner`).
+    pub registry_entry_id: u64,
     pub verdict: Result<Candidate, Skip>,
 }
 
@@ -88,6 +90,7 @@ pub fn scan(pin: &str) -> Result<Vec<Seen>, nusb::Error> {
             serial: d.serial_number().map(str::to_owned),
             product: d.product_string().map(str::to_owned),
             has_adb_interface: has_adb,
+            registry_entry_id: d.registry_entry_id(),
             verdict,
         });
     }

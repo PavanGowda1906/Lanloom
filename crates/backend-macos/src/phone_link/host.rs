@@ -136,6 +136,9 @@ fn apply(report: LinkReport, ifname: &str, applied: &Mutex<Applied>, state: &wat
         LinkReport::Absent => {
             state.send_replace(PhoneLinkState::Absent);
         }
+        LinkReport::InUse { by } => {
+            state.send_replace(PhoneLinkState::InUse { by });
+        }
     }
 }
 

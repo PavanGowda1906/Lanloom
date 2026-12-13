@@ -46,12 +46,46 @@ pub enum SourceEvent<S> {
     Attached(S),
     TetheringOff,
     Absent,
+    /// The phone is tethering but another program holds its tethering interface (description of the holder).
+    InUse(String),
 }
 
 pub trait DeviceSource: Send {
     type Session;
-    /// Resolves when the pinned phone (re)appears, or its presence state changes.
+    /// Resolves when the pinned phone (re)appears, or its presence state changes. The engine keeps one call alive
+    /// across its ticks (never cancels it to tick), so implementations may wait and retry inside.
     fn next(&mut self) -> impl Future<Output = SourceEvent<Self::Session>> + Send;
+}
+
+/// What the device source last said while there was no session. Events during `Holding` are not reported (the link
+/// still owns the state); when the hold expires, the final state must say *why* (live T-R3d: tethering dropped to a
+/// non-RNDIS USB mode during a hold and the user saw "absent" instead of "tethering off"; live 2026-12-12: another
+/// tethering app took the phone during a hold and the user saw "phone disconnected").
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceSaid {
+    Absent,
+    TetheringOff,
+    InUse(String),
+}
+
+impl SourceSaid {
+    /// The report that refines `Down` / `Absent` (none when absent is the whole story).
+    fn report(&self) -> Option<LinkReport> {
+        match self {
+            SourceSaid::Absent => None,
+            SourceSaid::TetheringOff => Some(LinkReport::TetheringOff),
+            SourceSaid::InUse(by) => Some(LinkReport::InUse { by: by.clone() }),
+        }
+    }
+}
+
+/// Link outputs while there is no device: reports go out, frames to the phone are dropped.
+async fn report_only(reports: &mpsc::Sender<LinkReport>, outs: Vec<LinkOut>) {
+    for o in outs {
+        if let LinkOut::Report(r) = o {
+            let _ = reports.send(r).await;
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -157,40 +191,44 @@ where
         // Re-open backoff: right after a blink the first open often fails (0xe00002ed, still enumerating, live
         // T-R3); a fixed 1 s wait dominated recovery. 100 ms doubling to 1 s, reset on a successful INIT.
         let mut init_backoff = INIT_BACKOFF_MIN;
-        // What the device source last said while we had no session. Events during `Holding` are not reported (the
-        // link still owns the state); when the hold expires, the final state must say *why* (live T-R3d: tethering
-        // dropped to a non-RNDIS USB mode during a hold and the user saw "absent" instead of "tethering off").
-        let mut src_tethering_off = false;
+        let mut src_said = SourceSaid::Absent;
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            // ---- wait for the phone (Holding timer keeps running)
+            // ---- wait for the phone (Holding timer keeps running). One `next()` call stays alive across ticks: the
+            // 50 ms tick used to drop and restart it, which cancelled any open/claim slower than a tick and restarted
+            // the source's scan 20×/s (live 2026-12-12: 21 000 failed claims in 18 min while another app held the
+            // phone). Only fields other than `source` are touched while it is pending.
             let session = loop {
-                tokio::select! {
-                    ev = self.source.next() => match ev {
-                        SourceEvent::Attached(s) => { src_tethering_off = false; break s }
-                        SourceEvent::TetheringOff => {
-                            src_tethering_off = true;
-                            if *self.link.phase() == Phase::NoDevice {
-                                self.report(LinkReport::TetheringOff).await;
+                let ev = {
+                    let mut next = std::pin::pin!(self.source.next());
+                    loop {
+                        tokio::select! {
+                            ev = &mut next => break ev,
+                            _ = tick.tick() => {
+                                let o = self.link.tick(self.start.elapsed());
+                                let went_down = o.iter().any(|x| matches!(x, LinkOut::Report(LinkReport::Down)));
+                                report_only(&self.reports, o).await;
+                                if went_down && let Some(r) = src_said.report() {
+                                    let _ = self.reports.send(r).await;
+                                }
                             }
-                        }
-                        SourceEvent::Absent => {
-                            src_tethering_off = false;
-                            if *self.link.phase() == Phase::NoDevice {
-                                self.report(LinkReport::Absent).await;
-                            }
-                        }
-                    },
-                    _ = tick.tick() => {
-                        let o = self.link.tick(self.now());
-                        let went_down = o.iter().any(|x| matches!(x, LinkOut::Report(LinkReport::Down)));
-                        let _ = self.outs(o).await; // no device: frames to the phone are dropped
-                        if went_down && src_tethering_off {
-                            self.report(LinkReport::TetheringOff).await;
+                            _ = shutdown.changed() => if *shutdown.borrow() { return self.counters },
                         }
                     }
-                    _ = shutdown.changed() => if *shutdown.borrow() { return self.counters },
+                };
+                let said = match ev {
+                    SourceEvent::Attached(s) => {
+                        src_said = SourceSaid::Absent;
+                        break s;
+                    }
+                    SourceEvent::TetheringOff => SourceSaid::TetheringOff,
+                    SourceEvent::Absent => SourceSaid::Absent,
+                    SourceEvent::InUse(by) => SourceSaid::InUse(by),
+                };
+                if *self.link.phase() == Phase::NoDevice {
+                    self.report(said.report().unwrap_or(LinkReport::Absent)).await;
                 }
+                src_said = said;
             };
             self.counters.sessions += 1;
             let Session { ctl, mut rx, mut tx, mut notify } = session;

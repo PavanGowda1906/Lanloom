@@ -10,6 +10,9 @@ pub enum Fault {
     PhoneTetheringOff,
     /// USB blink in progress (≤ hold grace). Informational.
     PhoneLinkHolding,
+    /// The phone is tethering, but another program on this Mac (detail: who) holds its USB tethering interface, so
+    /// Lanloom cannot open it. Only the user can end it (quit or retire that program).
+    PhoneInUse(String),
     PhoneLinkError(String),
     CarrierMissing,
     SharingOff,
@@ -40,6 +43,7 @@ impl Fault {
         matches!(
             self,
             Fault::PhoneTetheringOff
+                | Fault::PhoneInUse(_)
                 | Fault::SharingOff
                 | Fault::SharingNeedsReselect
                 | Fault::FirewallHooksMissing

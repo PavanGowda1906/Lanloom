@@ -107,6 +107,9 @@ pub struct LanConfig {
     /// Pause the AirDrop / Continuity radio while the Wi-Fi hotspot is on: it shares the Wi-Fi radio and pulls it
     /// off the hotspot's channel. Off by default (it also stops Handoff, Universal Control and Sidecar).
     pub pause_airdrop: bool,
+    /// Let hotspot devices open connections to this Mac itself (File Sharing, Screen Sharing, AirPlay, …). Off by
+    /// default: they get DNS, DHCP and the internet only. Devices on wired ports always may (e.g. a server).
+    pub allow_lan_to_mac: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +192,7 @@ impl Default for LanConfig {
             wired: Vec::new(),
             extra_nat_cidrs: Vec::new(),
             pause_airdrop: false,
+            allow_lan_to_mac: false,
         }
     }
 }

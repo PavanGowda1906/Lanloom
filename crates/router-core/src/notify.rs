@@ -25,6 +25,8 @@ pub enum NoticeKind {
     PhoneDisconnected,
     PhoneConnected,
     TetheringOff,
+    /// Another program on the Mac holds the phone's USB tethering.
+    PhoneInUse,
     HotspotDown,
     HotspotUp,
     NewDevice,
@@ -49,6 +51,15 @@ enum Link {
     Holding,
     Absent,
     TetheringOff,
+    InUse,
+}
+
+/// Who holds the phone, when another program does.
+fn in_use_by(s: &Status) -> Option<&str> {
+    s.faults.iter().find_map(|f| match f {
+        Fault::PhoneInUse(by) => Some(by.as_str()),
+        _ => None,
+    })
 }
 
 fn link_of(s: &Status) -> Link {
@@ -56,6 +67,7 @@ fn link_of(s: &Status) -> Link {
         Some(p) if p.holding => Link::Holding,
         Some(_) => Link::Up,
         None if s.faults.contains(&Fault::PhoneTetheringOff) => Link::TetheringOff,
+        None if in_use_by(s).is_some() => Link::InUse,
         None => Link::Absent,
     }
 }
@@ -165,6 +177,20 @@ impl Notifier {
                     NoticeKind::TetheringOff,
                     "USB tethering is off on the phone",
                     "Turn on USB tethering on the phone to share its internet.",
+                );
+                self.link_down_told = true;
+            }
+            // Told even if the link was never up (at boot the other program can win the race before we ever connect).
+            Link::InUse if settled && !self.link_down_told => {
+                let by = in_use_by(s).unwrap_or("Another program").to_owned();
+                self.push(
+                    unix_ms,
+                    NoticeKind::PhoneInUse,
+                    "Another app is using the phone",
+                    format!(
+                        "{by} holds the phone's USB tethering, so hotspot devices have no internet. Quit it; Lanloom \
+                         connects as soon as it lets go."
+                    ),
                 );
                 self.link_down_told = true;
             }
@@ -321,6 +347,25 @@ mod tests {
         assert!(run(&mut n, t, 40, &st(None, vec![Fault::PhoneAbsent], true)).is_empty(), "once");
         assert_eq!(run(&mut n, t, 50, &st(UP, vec![], true)), vec![NoticeKind::PhoneConnected]);
         assert!(run(&mut n, t, 51, &st(UP, vec![], true)).is_empty());
+    }
+
+    #[test]
+    fn phone_held_by_another_app_is_told_once_and_not_as_a_disconnect() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        let busy = || vec![Fault::PhoneInUse("AndroidTether (pid 526)".into())];
+        run(&mut n, t, 0, &st(UP, vec![], true));
+        run(&mut n, t, 10, &st(HOLD, vec![Fault::PhoneLinkHolding], true));
+        // the other app took the phone during the hold: when the hold ends the link is "in use", never "disconnected"
+        run(&mut n, t, 40, &st(None, busy(), true));
+        assert_eq!(run(&mut n, t, 46, &st(None, busy(), true)), vec![NoticeKind::PhoneInUse]);
+        assert!(n.notices().last().unwrap().body.starts_with("AndroidTether (pid 526) holds"));
+        assert!(run(&mut n, t, 100, &st(None, busy(), true)).is_empty(), "once");
+        assert_eq!(run(&mut n, t, 120, &st(UP, vec![], true)), vec![NoticeKind::PhoneConnected]);
+        // at boot, before the link was ever up: still told (the other app won the race)
+        let mut m = Notifier::new(BTreeSet::from(["x".to_string()]));
+        run(&mut m, t, 0, &st(None, busy(), true));
+        assert_eq!(run(&mut m, t, 6, &st(None, busy(), true)), vec![NoticeKind::PhoneInUse]);
     }
 
     #[test]

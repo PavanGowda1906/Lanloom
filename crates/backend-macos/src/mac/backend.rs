@@ -959,6 +959,7 @@ mod tests {
                 phone_net: Some((Ipv4Addr::new(10, 136, 188, 0), 24)),
                 loop_guard: vec![],
                 blocked: vec![],
+                mac_shield: None,
             }),
         }
     }

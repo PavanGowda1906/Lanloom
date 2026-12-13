@@ -109,7 +109,14 @@ fn list(pin: &str) -> i32 {
     println!("pinned serial: {pin}  (read-only scan; no device opened)");
     for s in &seen {
         let verdict = match &s.verdict {
-            Ok(c) => format!("CANDIDATE comm_if={} data_if={} loc={:#010x}", c.comm_interface, c.data_interface, c.location_id),
+            Ok(c) => format!(
+                "CANDIDATE comm_if={} data_if={} loc={:#010x} held by: {}",
+                c.comm_interface,
+                c.data_interface,
+                c.location_id,
+                backend_macos::phone_link::owner::exclusive_owner(s.registry_entry_id, c.comm_interface)
+                    .map_or_else(|| "nobody".into(), |h| h.shown)
+            ),
             Err(e) => format!("skip: {e:?}"),
         };
         println!(
@@ -140,6 +147,10 @@ async fn setup(serial: &str) -> i32 {
         }
         Ok(SourceEvent::Absent) => {
             println!("phone {serial} not found");
+            return 1;
+        }
+        Ok(SourceEvent::InUse(by)) => {
+            println!("phone {serial} is in use by {by}: quit that program first");
             return 1;
         }
         Err(_) => {

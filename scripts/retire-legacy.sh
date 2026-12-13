@@ -9,6 +9,11 @@
 #      → `launchctl bootout` + `launchctl disable` (plist and script are left in place, untouched).
 #   2. sleepwatcher (Homebrew service, label homebrew.mxcl.sleepwatcher or sh.brew.sleepwatcher) and its
 #      ~/.sleep / ~/.wakeup hooks → service disabled, hooks renamed to *.lanloom-retired-<time>.
+#   3. AndroidTether (LaunchDaemon com.hakansaglam.android-tether, `android-tether --watch` as root at boot): a second
+#      userspace RNDIS driver. It grabs the phone's tethering interface whenever it sees it (at boot, and again right
+#      after Lanloom connects), makes its own utun the Mac's route and overrides DNS; while it holds the phone,
+#      Lanloom cannot connect and hotspot devices have no internet → `launchctl bootout` + `launchctl disable`
+#      (the app and plist are left in place, untouched).
 # Nothing else is touched. Undo: sudo <log dir>/undo.sh
 set -u
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0"; exit 1; }
@@ -108,6 +113,49 @@ for hook in .sleep .wakeup; do
   fi
 done
 [ "$hooks_found" = 0 ] && say "   no ~/.sleep or ~/.wakeup hooks — nothing to do"
+
+# ---- 3. AndroidTether (a second RNDIS driver that takes the phone away from Lanloom)
+AT_LABEL=com.hakansaglam.android-tether
+AT_PLIST=/Library/LaunchDaemons/$AT_LABEL.plist
+at_loaded=0; launchctl print "system/$AT_LABEL" >/dev/null 2>&1 && at_loaded=1
+if [ ! -f "$AT_PLIST" ] && [ "$at_loaded" = 0 ]; then
+  say "3. AndroidTether: not installed — nothing to do"
+elif launchctl print-disabled system 2>/dev/null | grep -q "\"$AT_LABEL\" => disabled" && [ "$at_loaded" = 0 ]; then
+  say "3. AndroidTether: already disabled — nothing to do"
+else
+  say "3. AndroidTether runs at boot as root (loaded: $at_loaded):"
+  sed -n '/ProgramArguments/,/<\/array>/p' "$AT_PLIST" 2>/dev/null | sed 's/^/      | /' | tee -a "$LOGDIR/run.log"
+  say "   It opens the phone's USB tethering whenever it sees it, so Lanloom cannot keep its link, and it"
+  say "   replaces the Mac's route and DNS with its own (utun). Only one program can drive the phone."
+  if ask "   Disable AndroidTether (bootout now + disable at boot; app and plist kept)?"; then
+    [ "$at_loaded" = 1 ] && add_undo "launchctl bootstrap system $AT_PLIST 2>/dev/null || true"
+    add_undo "launchctl enable system/$AT_LABEL"
+    [ "$at_loaded" = 1 ] && launchctl bootout "system/$AT_LABEL" 2>&1 | tee -a "$LOGDIR/run.log"
+    launchctl disable "system/$AT_LABEL"
+    if launchctl print-disabled system | grep -q "\"$AT_LABEL\" => disabled"; then
+      say "   done: AndroidTether disabled"; changed=1
+      sleep 2
+      if netstat -rn -f inet 2>/dev/null | grep -qE '^(0/1|128\.0/1) .*utun'; then
+        say "   !! a split default route via utun is still there (AndroidTether's?):"
+        netstat -rn -f inet | grep -E '^(0/1|128\.0/1) ' | sed 's/^/      | /' | tee -a "$LOGDIR/run.log"
+        say "   unplug and replug the phone, or restart the Mac, to clear it"
+      else
+        say "   its utun route is gone"
+      fi
+      # it publishes State:/Network/Service/android-tether/* (global DNS override) while connected
+      if printf 'list State:/Network/Service/android-tether/.*\n' | scutil 2>/dev/null | grep -q 'subKey'; then
+        say "   !! its DNS/network entries are still published (State:/Network/Service/android-tether/*):"
+        say "   unplug and replug the phone, or restart the Mac, to clear them"
+      else
+        say "   its DNS override is gone"
+      fi
+    else
+      say "   !! could not confirm it is disabled"
+    fi
+  else
+    say "   skipped (Lanloom will show \"The phone is in use by AndroidTether\" whenever it holds the phone)"
+  fi
+fi
 
 chown -R "$USER_NAME" "$LOGDIR" 2>/dev/null
 say ""

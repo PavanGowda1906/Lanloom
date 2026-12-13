@@ -160,6 +160,25 @@ pub struct Status {
     pub notices: Vec<crate::notify::Notice>,
 }
 
+impl Status {
+    /// What any local account may see: whether the router runs and is healthy, nothing about devices, the hotspot,
+    /// the phone, settings or traffic. Every field stays present (the app decodes them all).
+    pub fn redacted(&self) -> Status {
+        Status {
+            state: self.state.clone(),
+            faults: self.faults.clone(),
+            enabled: self.enabled,
+            lease_held: self.lease_held,
+            lid_mode: self.lid_mode,
+            uplink_installed: self.uplink_installed,
+            firewall_applied: self.firewall_applied,
+            dns_running: self.dns_running,
+            seq: self.seq,
+            ..Status::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TrafficView {
     /// bits/s through the phone link (all mobile data: the Mac + the hotspot)
@@ -284,6 +303,37 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_accounts_see_only_whether_the_router_runs() {
+        let full = Status {
+            enabled: true,
+            lease_held: true,
+            dns_running: true,
+            seq: 9,
+            devices: vec![DeviceView {
+                mac: "02:00:00:00:00:01".into(),
+                name: "Alex's iPhone".into(),
+                announced_name: None,
+                custom_name: false,
+                ip: Some("192.168.2.17".into()),
+                online: true,
+                idle_secs: 0,
+                wired: false,
+                blocked: false,
+            }],
+            hotspot: Some(crate::hotspot::HotspotView { ssid: "home".into(), channel: 1, security: "WPA3 Personal".into(), sharing_on: true }),
+            phone_name: Some("vivo V2437".into()),
+            ..Status::default()
+        };
+        let r = full.redacted();
+        assert!(r.enabled && r.lease_held && r.dns_running && r.seq == 9);
+        assert!(r.devices.is_empty() && r.hotspot.is_none() && r.phone_name.is_none());
+        let json = serde_json::to_value(&r).unwrap();
+        let all = serde_json::to_value(&full).unwrap();
+        let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&json), keys(&all), "every key the app decodes is still there");
+    }
 
     #[test]
     fn roundtrip_split_frames() {

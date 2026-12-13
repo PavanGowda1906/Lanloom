@@ -32,6 +32,8 @@ pub struct Observed {
     pub loop_guard_ips: Vec<Ipv4Addr>,
     /// Hotspot clients the user blocked from the internet.
     pub blocked_ips: Vec<Ipv4Addr>,
+    /// `Some(wired device IPs)`: LAN devices may not open connections to the Mac, except those. `None`: allowed.
+    pub mac_shield: Option<Vec<Ipv4Addr>>,
     /// The LAN side as it is now: bridge interface and the subnets NATed out the phone link.
     pub lan_ifname: String,
     pub lan_cidrs: Vec<(Ipv4Addr, u8)>,
@@ -61,6 +63,7 @@ impl Default for Observed {
             power: PowerFacts::default(),
             loop_guard_ips: Vec::new(),
             blocked_ips: Vec::new(),
+            mac_shield: Some(Vec::new()),
             lan_ifname: String::new(),
             lan_cidrs: Vec::new(),
             dns_error: None,
@@ -90,6 +93,7 @@ pub struct FirewallKey {
     pub phone_net: Option<(Ipv4Addr, u8)>,
     pub loop_guard: Vec<Ipv4Addr>,
     pub blocked: Vec<Ipv4Addr>,
+    pub mac_shield: Option<Vec<Ipv4Addr>>,
     /// A different bridge or subnet (Sharing restarted elsewhere) rebuilds the rules.
     pub lan_ifname: String,
     pub lan_cidrs: Vec<(Ipv4Addr, u8)>,
@@ -264,9 +268,10 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
     }
     match &o.phone {
         // the phone is not needed while Wi-Fi carries the internet
-        PhoneLinkState::Absent | PhoneLinkState::TetheringOff if use_wifi => {}
+        PhoneLinkState::Absent | PhoneLinkState::TetheringOff | PhoneLinkState::InUse { .. } if use_wifi => {}
         PhoneLinkState::Absent => faults.push(Fault::PhoneAbsent),
         PhoneLinkState::TetheringOff => faults.push(Fault::PhoneTetheringOff),
+        PhoneLinkState::InUse { by } => faults.push(Fault::PhoneInUse(by.clone())),
         PhoneLinkState::Holding { .. } => faults.push(Fault::PhoneLinkHolding),
         PhoneLinkState::Up { .. } => {}
     }
@@ -274,7 +279,11 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
     let want_uplink = if use_wifi {
         None // the Mac's own Wi-Fi service is already its primary; no override
     } else if o.vpn_active {
-        faults.push(Fault::VpnActive);
+        // While another program holds the phone, the "VPN" owning the Mac's route is almost always that program's
+        // own tunnel (live 2026-12-12: AndroidTether's utun4): `PhoneInUse` already says what is going on.
+        if !matches!(o.phone, PhoneLinkState::InUse { .. }) {
+            faults.push(Fault::VpnActive);
+        }
         None
     } else if holding {
         a.uplink.clone() // keep whatever we had through a blink
@@ -297,6 +306,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
             phone_net: None,
             loop_guard: o.loop_guard_ips.clone(),
             blocked: o.blocked_ips.clone(),
+            mac_shield: o.mac_shield.clone(),
             lan_ifname: o.lan_ifname.clone(),
             lan_cidrs: o.lan_cidrs.clone(),
         })
@@ -306,6 +316,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
         phone_net: Some((network(u.addr, u.prefix), u.prefix)),
         loop_guard: o.loop_guard_ips.clone(),
         blocked: o.blocked_ips.clone(),
+        mac_shield: o.mac_shield.clone(),
         lan_ifname: o.lan_ifname.clone(),
         lan_cidrs: o.lan_cidrs.clone(),
         })
@@ -536,6 +547,28 @@ mod tests {
     }
 
     #[test]
+    fn phone_held_by_another_app_is_named_and_its_tunnel_is_not_called_a_vpn() {
+        use crate::config::UplinkSource;
+        // live 2026-12-12: AndroidTether held the phone and made its own utun the Mac's primary route
+        let by = "AndroidTether (pid 526)".to_string();
+        let o = Observed { phone: PhoneLinkState::InUse { by: by.clone() }, vpn_active: true, ..Default::default() };
+        let d = Desired { run: true, source: UplinkSource::Phone, ..Default::default() };
+        let p = plan(&d, &o, &started(), 20);
+        assert_eq!(p.faults, vec![Fault::PhoneInUse(by)]);
+        assert!(matches!(p.state, RouterState::Degraded(_)));
+        assert!(!p.actions.iter().any(|x| matches!(x, Action::InstallUplink(_) | Action::ApplyFirewall(_))));
+        // a real VPN while our link is up is still reported
+        let vpn = Observed { phone: up([10, 136, 188, 1]), vpn_active: true, ..Default::default() };
+        assert!(plan(&d, &vpn, &started(), 20).faults.contains(&Fault::VpnActive));
+        // automatic source: like an absent phone, the Mac's own Wi-Fi may carry the LAN meanwhile
+        let auto = Desired { source: UplinkSource::Auto, ..d };
+        let o = Observed { wifi: wifi([172, 19, 47, 198]), vpn_active: false, ..o };
+        let p = plan(&auto, &o, &started(), 20);
+        assert_eq!(fw_ext(&p).as_deref(), Some("en0"));
+        assert!(p.faults.is_empty(), "{:?}", p.faults);
+    }
+
+    #[test]
     fn hooks_missing_blocks_firewall_but_not_uplink() {
         let o = Observed { phone: up([10, 136, 188, 1]), firewall_hooks_missing: true, ..Default::default() };
         let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &started(), 20);
@@ -552,6 +585,7 @@ mod tests {
             phone_net: Some((Ipv4Addr::new(10, 136, 188, 0), 24)),
             loop_guard: vec![],
             blocked: vec![],
+            mac_shield: Some(vec![]),
             lan_ifname: String::new(),
             lan_cidrs: vec![],
         };
@@ -597,6 +631,7 @@ mod tests {
             phone_net: Some((Ipv4Addr::new(10, 136, 188, 0), 24)),
             loop_guard: vec![],
             blocked: vec![],
+            mac_shield: Some(vec![]),
             lan_ifname: String::new(),
             lan_cidrs: vec![],
         });
@@ -710,6 +745,7 @@ mod tests {
                 phone_net: None,
                 loop_guard: vec![],
                 blocked: vec![],
+                mac_shield: Some(vec![]),
                 lan_ifname: String::new(),
                 lan_cidrs: vec![],
             }),

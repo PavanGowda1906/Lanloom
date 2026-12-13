@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::str::FromStr;
 use std::time::Duration;
 
-use hickory_proto::op::{Message, MessageType, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, RecordType};
 use lanloomd::dpctl::DataplaneProc;
 use router_core::config::Config;
@@ -23,9 +23,7 @@ fn dataplane_serves_dns_on_passed_socket() {
     cfg.dns.local_records = vec![router_core::config::LocalRecord { name: "deb".into(), addr: Ipv4Addr::new(192, 168, 2, 250) }];
     cfg.dataplane.binary = env!("CARGO_BIN_EXE_lanloom-dataplane").into();
     let mut dp = DataplaneProc::new(cfg);
-    let mut q = Message::new();
-    q.set_id(7);
-    q.set_message_type(MessageType::Query);
+    let mut q = Message::new(7, MessageType::Query, OpCode::Query);
     q.add_query(Query::query(Name::from_str("deb.lan.").unwrap(), RecordType::A));
     let c = UdpSocket::bind("127.0.0.1:0").unwrap();
     c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
@@ -59,7 +57,7 @@ fn dataplane_serves_dns_on_passed_socket() {
         let who = who.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         panic!("data plane did not answer on 127.0.0.1:{port} after a respawn; UDP holders:\n{who}");
     };
-    let ips: Vec<Ipv4Addr> = m.answers().iter().filter_map(|r| if let RData::A(a) = r.data() { Some(a.0) } else { None }).collect();
+    let ips: Vec<Ipv4Addr> = m.answers.iter().filter_map(|r| if let RData::A(a) = &r.data { Some(a.0) } else { None }).collect();
     assert_eq!(ips, vec![Ipv4Addr::new(192, 168, 2, 250)]);
     dp.stop();
 }

@@ -32,6 +32,21 @@ pub struct Settings {
     pub pause_airdrop: bool,
     /// Where the internet comes from (menu: Internet Sharing › Share from).
     pub uplink_source: crate::config::UplinkSource,
+    /// Hotspot devices may open connections to this Mac (File Sharing, Screen Sharing, AirPlay). Off by default.
+    pub allow_lan_to_mac: bool,
+}
+
+/// Wired ports a request adds or changes must be real Ethernet ports under their real service name (`real`: the
+/// Mac's Ethernet ports as (interface, service)). This keeps a request from bridging some other interface into the
+/// LAN or switching an unrelated service (Wi-Fi, a VPN) off. Ports already in the settings may stay while their
+/// adapter is unplugged. Checked on requests only, never on load.
+pub fn check_new_wired_ports(old: &[WiredPort], new: &[WiredPort], real: &[(String, String)]) -> Result<(), String> {
+    for w in new.iter().filter(|w| !old.contains(w)) {
+        if !real.iter().any(|(i, svc)| *i == w.ifname && *svc == w.service_name) {
+            return Err(format!("{} ({}) is not one of this Mac's Ethernet ports.", w.ifname, w.service_name));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +91,7 @@ impl Settings {
             wired_ports: cfg.lan.wired.iter().map(|w| WiredPort { ifname: w.ifname.clone(), service_name: w.service_name.clone() }).collect(),
             local_names: cfg.dns.local_records.iter().map(|r| LocalName { name: r.name.clone(), ip: r.addr }).collect(),
             pause_airdrop: cfg.lan.pause_airdrop,
+            allow_lan_to_mac: cfg.lan.allow_lan_to_mac,
             uplink_source: cfg.phone.uplink_source,
         }
     }
@@ -108,6 +124,7 @@ impl Settings {
             })
             .collect();
         cfg.lan.pause_airdrop = self.pause_airdrop;
+        cfg.lan.allow_lan_to_mac = self.allow_lan_to_mac;
         cfg.phone.uplink_source = self.uplink_source;
         cfg.dns.local_records = self.local_names.iter().map(|n| LocalRecord { name: n.name.clone(), addr: n.ip }).collect();
     }
@@ -209,13 +226,26 @@ pub fn diff(old: &Settings, new: &Settings) -> Changes {
             || old.lid_cutoff_percent != new.lid_cutoff_percent
             || old.daily_data_warning_mb != new.daily_data_warning_mb
             || old.pause_airdrop != new.pause_airdrop
-            || old.uplink_source != new.uplink_source,
+            || old.uplink_source != new.uplink_source
+            || old.allow_lan_to_mac != new.allow_lan_to_mac,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_ethernet_ports_may_be_added() {
+        let port = |i: &str, svc: &str| WiredPort { ifname: i.into(), service_name: svc.into() };
+        let real = vec![("en11".to_owned(), "Portncs 100Mbps".to_owned())];
+        let kept = vec![port("en7", "Old Adapter")];
+        assert!(check_new_wired_ports(&[], &[port("en11", "Portncs 100Mbps")], &real).is_ok());
+        assert!(check_new_wired_ports(&[], &[port("en0", "Wi-Fi")], &real).is_err(), "not an Ethernet port");
+        assert!(check_new_wired_ports(&[], &[port("en11", "Wi-Fi")], &real).is_err(), "real port, wrong service");
+        assert!(check_new_wired_ports(&kept, &kept, &real).is_ok(), "an unplugged port already set up may stay");
+        assert!(check_new_wired_ports(&kept, &[], &real).is_ok(), "removing is always fine");
+    }
 
     fn base() -> Settings {
         Settings::from_config(&Config::default(), 0)

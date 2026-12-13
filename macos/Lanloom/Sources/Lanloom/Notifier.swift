@@ -26,7 +26,7 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
 
     static func group(of kind: String) -> String {
         switch kind {
-        case "phone_disconnected", "phone_connected": return "phone"
+        case "phone_disconnected", "phone_connected", "phone_in_use": return "phone"
         case "tethering_off": return "tethering"
         case "hotspot_down", "hotspot_up": return "hotspot"
         case "new_device": return "new_device"

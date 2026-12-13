@@ -500,6 +500,62 @@ async fn tethering_off_during_hold_is_reported_when_the_hold_expires() {
     assert_eq!(h.report().await, LinkReport::TetheringOff);
 }
 
+#[tokio::test(start_paused = true)]
+async fn phone_in_use_is_reported_and_named() {
+    let mut h = start();
+    h.src.send(SourceEvent::InUse("AndroidTether (pid 526)".into())).unwrap();
+    assert_eq!(h.report().await, LinkReport::InUse { by: "AndroidTether (pid 526)".into() });
+    h.src.send(SourceEvent::Absent).unwrap();
+    assert_eq!(h.report().await, LinkReport::Absent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn phone_taken_by_another_app_during_a_hold_is_reported_when_the_hold_expires() {
+    // live 2026-12-12: AndroidTether opened the phone 2 s after our link came up; the user saw "phone disconnected"
+    let mut h = start();
+    let mut p = h.attach();
+    h.report().await;
+    p.unplug();
+    assert_eq!(h.report().await, LinkReport::Holding);
+    let _ = h.src.send(SourceEvent::InUse("AndroidTether (pid 526)".into()));
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(h.report().await, LinkReport::Down);
+    assert_eq!(h.report().await, LinkReport::InUse { by: "AndroidTether (pid 526)".into() });
+}
+
+/// A source whose every attempt takes a while (an open/claim, a backoff): counts how often the engine starts one.
+struct SlowSource(Arc<Mutex<u32>>);
+impl DeviceSource for SlowSource {
+    type Session = FakeSession;
+    async fn next(&mut self) -> SourceEvent<FakeSession> {
+        *self.0.lock().unwrap() += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        SourceEvent::InUse("AndroidTether (pid 526)".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ticks_never_cancel_or_restart_a_pending_source_attempt() {
+    // live 2026-12-12: the 50 ms tick dropped `next()` and started a new open/claim each time: 20 attempts a second
+    let calls = Arc::new(Mutex::new(0u32));
+    let (_hin_tx, hin_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::channel(64);
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let cfg = LinkConfig { host_mac: HOST_MAC, hold_grace: Duration::from_secs(30), verify_timeout: Duration::from_millis(500) };
+    let engine = Engine::new(cfg, SlowSource(Arc::clone(&calls)), FakeHostRx(hin_rx), FakeHostTx::default(), rep_tx);
+    tokio::spawn(engine.run(sd_rx));
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    let n = *calls.lock().unwrap();
+    assert!((10..=12).contains(&n), "{n} attempts in 10.5 s (each takes 1 s; the tick must not restart them)");
+    // every completed attempt still reaches the engine
+    let mut in_use = 0;
+    while let Ok(r) = rep_rx.try_recv() {
+        assert_eq!(r, LinkReport::InUse { by: "AndroidTether (pid 526)".into() });
+        in_use += 1;
+    }
+    assert!(in_use >= 10, "{in_use}");
+}
+
 /// Not a pass/fail speed gate (CI machines vary): proves the RNDIS framing path is not the bottleneck by printing
 /// its throughput, and fails only if it is absurdly slow (< 1 Gbit/s in release, < 50 Mbit/s in debug).
 #[test]

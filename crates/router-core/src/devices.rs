@@ -186,6 +186,21 @@ pub fn blocked_ips(lan: &LanFacts<'_>, prefs: &DevicePrefs) -> Vec<Ipv4Addr> {
     v
 }
 
+/// Is a device seen on this bridge member on a wired port (not the Wi-Fi access point)? Same rule as the menu's.
+fn is_wired(via: &str) -> bool {
+    !via.starts_with("ap")
+}
+
+/// IPs of the devices on wired ports now (e.g. a server): they may reach the Mac while hotspot devices may not.
+pub fn wired_ips(clients: &[LanClient], lan: &LanFacts<'_>) -> Vec<Ipv4Addr> {
+    let bridge_ip = lan.subnet.map(|(a, _)| a);
+    let mut v: Vec<Ipv4Addr> =
+        clients.iter().filter(|c| is_wired(&c.via)).filter_map(|c| lan.ip_of(&c.mac)).filter(|ip| Some(*ip) != bridge_ip).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// The device list for the menu: everyone the bridge sees now, plus blocked devices that are away (so they can be
 /// unblocked). Online first (most recently active first), then by name.
 pub fn list(clients: &[LanClient], lan: &LanFacts<'_>, prefs: &DevicePrefs, online: &dyn Fn(&[u8; 6]) -> bool) -> Vec<DeviceView> {
@@ -211,7 +226,7 @@ pub fn list(clients: &[LanClient], lan: &LanFacts<'_>, prefs: &DevicePrefs, onli
             ip: ip.map(|i| i.to_string()),
             online,
             idle_secs: idle,
-            wired: !via.starts_with("ap"),
+            wired: is_wired(via),
             blocked: prefs.blocked.contains(&k),
             mac: k,
         });
@@ -272,6 +287,22 @@ mod tests {
         assert_eq!(l[1].name, "motorola-edge-50");
         assert!(!l[1].online && l[1].blocked, "blocked devices stay listed while away");
         assert_eq!(blocked_ips(&facts, &prefs), vec![Ipv4Addr::new(192, 168, 2, 16)]);
+    }
+
+    #[test]
+    fn only_wired_devices_may_reach_the_mac() {
+        const DEB: [u8; 6] = [0x02, 0x5a, 0x11, 0x22, 0x33, 0x44];
+        let leases = vec![
+            LeaseEntry { name: Some("deb".into()), ip: Ipv4Addr::new(192, 168, 2, 250), mac: DEB, expiry: 10 },
+            LeaseEntry { name: Some("iPhone".into()), ip: Ipv4Addr::new(192, 168, 2, 17), mac: IPHONE, expiry: 10 },
+        ];
+        let cidrs = [(Ipv4Addr::new(192, 168, 2, 1), 24)];
+        let lan = LanFacts { leases: &leases, arp: &[], subnet: Some((Ipv4Addr::new(192, 168, 2, 1), 24)), lan_cidrs: &cidrs };
+        let clients = vec![
+            LanClient { mac: DEB, via: "en11".into(), idle_secs: 1 },
+            LanClient { mac: IPHONE, via: "ap1".into(), idle_secs: 1 },
+        ];
+        assert_eq!(wired_ips(&clients, &lan), vec![Ipv4Addr::new(192, 168, 2, 250)]);
     }
 
     #[test]

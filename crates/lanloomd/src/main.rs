@@ -83,6 +83,10 @@ async fn main() -> std::process::ExitCode {
         eprintln!("lanloomd must run as root (launchd daemon); set LANLOOM_DEV=1 for unprivileged IPC development");
         return ExitCode::from(1);
     }
+    // SAFETY: as above.
+    if unsafe { libc::geteuid() } == 0 {
+        lanloomd::make_private(&cfg.ipc.state_dir, lanloomd::LOG_PATH);
+    }
 
     let backend = Arc::new(
         MacBackend::new(cfg.ipc.state_dir.clone()).with_watch_ifnames(cfg.lan.wired.iter().map(|w| w.ifname.clone()).collect()),

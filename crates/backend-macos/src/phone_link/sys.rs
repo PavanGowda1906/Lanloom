@@ -115,17 +115,29 @@ fn sin(a: Ipv4Addr) -> SockaddrIn {
 }
 
 /// AF_INET datagram socket used as the ioctl handle.
+/// Take ownership of a fresh descriptor and mark it close-on-exec: the broker runs as root and spawns the data plane
+/// (as `nobody`), which must not inherit raw sockets or the BPF device. macOS has no `SOCK_CLOEXEC`, so the flag is
+/// set right after creation.
+fn own_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, valid descriptor nobody else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: fcntl on a descriptor we own.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
 struct IoctlSock(OwnedFd);
 
 impl IoctlSock {
     fn new() -> io::Result<Self> {
         // SAFETY: plain socket(2); the fd is immediately owned.
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fd is a fresh, valid descriptor we own.
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        Ok(Self(own_cloexec(fd)?))
     }
 
     /// SAFETY contract: `arg` must point to a properly sized, initialised struct for `req`.
@@ -379,12 +391,7 @@ pub fn scoped_default_msg(add: bool, gateway: Ipv4Addr, ifindex: u16, seq: i32) 
 
 fn route_socket_write(msg: &[u8]) -> io::Result<()> {
     // SAFETY: socket(2).
-    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh fd we own.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = own_cloexec(unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) })?;
     // SAFETY: writing an initialised buffer to our fd.
     let n = unsafe { libc::write(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) };
     if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -404,12 +411,7 @@ pub fn scoped_default(add: bool, ifname_: &str, gateway: Ipv4Addr) -> io::Result
 pub fn arp_delete(ifname_: &str, ip: Ipv4Addr) -> io::Result<()> {
     let idx = u16::try_from(if_index(ifname_)?).map_err(|_| io::Error::other("ifindex"))?;
     // SAFETY: socket(2).
-    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fresh fd we own.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let fd = own_cloexec(unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) })?;
     let msg = arp_delete_msg(ip, idx, 1);
     // SAFETY: writing an initialised buffer to our fd.
     let n = unsafe { libc::write(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) };
@@ -434,7 +436,7 @@ pub fn open_bpf(peer: &str) -> io::Result<OwnedFd> {
     for i in 0..256 {
         let path = CString::new(format!("/dev/bpf{i}")).map_err(|_| io::Error::other("path"))?;
         // SAFETY: open(2) with a valid path.
-        fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+        fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd >= 0 {
             break;
         }
@@ -655,6 +657,14 @@ mod tests {
         assert!(ifname("a-very-long-interface-name").is_err());
         assert_eq!(prefix_mask(24), Ipv4Addr::new(255, 255, 255, 0));
         assert_eq!(prefix_mask(0), Ipv4Addr::UNSPECIFIED);
+    }
+
+    #[test]
+    fn raw_sockets_are_not_inherited_by_the_data_plane() {
+        let s = IoctlSock::new().unwrap();
+        // SAFETY: F_GETFD on our own descriptor.
+        let flags = unsafe { libc::fcntl(s.0.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "close-on-exec set");
     }
 
     #[test]

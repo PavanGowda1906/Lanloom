@@ -73,10 +73,18 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
     let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
     let peer = ctx.auth.identify(stream.as_raw_fd());
     let may_mutate = peer.as_ref().is_some_and(|p| ctx.auth.may_mutate(p));
+    // Every status this connection gets (answers and pushed events) is redacted unless the peer is root or the
+    // console user: other local accounts only learn whether the router is up.
+    let read_all = peer.as_ref().is_some_and(|p| ctx.auth.may_read_all(p));
     let (mut rd, mut wr) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<Response>(64);
     let writer = tokio::spawn(async move {
         while let Some(r) = out_rx.recv().await {
+            let r = match r {
+                Response::Status(s) if !read_all => Response::Status(s.redacted()),
+                Response::Event(s) if !read_all => Response::Event(s.redacted()),
+                r => r,
+            };
             let Ok(bytes) = encode(&r) else { continue };
             if wr.write_all(&bytes).await.is_err() {
                 return;

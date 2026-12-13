@@ -273,6 +273,11 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         self.observed.blocked_ips = ips;
     }
 
+    /// `Some(allowed)`: shield the Mac from LAN devices except `allowed` (wired devices); `None`: no shield.
+    pub fn set_mac_shield(&mut self, shield: Option<Vec<Ipv4Addr>>) {
+        self.observed.mac_shield = shield;
+    }
+
     /// The phone link's interface (while a link is open).
     pub fn phone_ifname(&self) -> Option<String> {
         self.link.as_ref().map(|l| l.ifname().to_owned())
@@ -365,7 +370,10 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         // Automatic phone choice: if the phone in use is gone from USB and another phone is tethering, switch.
         if self.cfg.phone.usb_serial.is_empty()
             && let Some(cur) = self.link_serial.clone()
-            && matches!(self.link.as_ref().map(|l| l.state().borrow().clone()), Some(PhoneLinkState::Absent | PhoneLinkState::TetheringOff))
+            && matches!(
+                self.link.as_ref().map(|l| l.state().borrow().clone()),
+                Some(PhoneLinkState::Absent | PhoneLinkState::TetheringOff | PhoneLinkState::InUse { .. })
+            )
             && let Ok(next) = self.choose_phone()
             && next != cur
         {
@@ -648,6 +656,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                         phone_net: k.phone_net,
                         loop_guard: k.loop_guard.clone(),
                         blocked: k.blocked.clone(),
+                        mac_shield: k.mac_shield.clone(),
                     }),
                 };
                 b.apply_firewall(&plan).await?;

@@ -12,6 +12,12 @@ use tokio::time::Instant;
 
 pub const MAX_TTL: u32 = 3600;
 pub const NEGATIVE_TTL: u32 = 30;
+/// UDP queries being answered at once; more are dropped (clients retry). Bounds memory and upstream sockets.
+pub const MAX_UDP_IN_FLIGHT: usize = 256;
+/// Open DNS-over-TCP connections; more are closed at once.
+pub const MAX_TCP_CONNECTIONS: usize = 32;
+/// A TCP client must send each length prefix and query within this.
+const TCP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ForwarderConfig {
@@ -35,7 +41,8 @@ pub struct Stats {
     pub dropped: u64,
 }
 
-type Key = (String, u16);
+/// (name, type, class): a query in another class never shares an entry with the usual IN one.
+type Key = (String, u16, u16);
 
 struct CacheEntry {
     answer: Message,
@@ -144,18 +151,22 @@ impl Forwarder {
         self.lock().stats
     }
 
+    fn note_dropped(&self) {
+        self.lock().stats.dropped += 1;
+    }
+
     /// Handle one wire-format query. `None` = drop (malformed / not a query).
     pub async fn handle(&self, query: &[u8]) -> Option<Vec<u8>> {
         let Ok(q) = Message::from_vec(query) else {
             self.lock().stats.dropped += 1;
             return None;
         };
-        if q.message_type() != MessageType::Query || q.op_code() != OpCode::Query || q.queries().len() != 1 {
+        if q.metadata.message_type != MessageType::Query || q.metadata.op_code != OpCode::Query || q.queries.as_slice().len() != 1 {
             self.lock().stats.dropped += 1;
             return None;
         }
         self.lock().stats.queries += 1;
-        let question = q.queries()[0].clone();
+        let question = q.queries.as_slice()[0].clone();
         let qname = lower_fqdn(question.name());
 
         // ---- local zone
@@ -171,16 +182,16 @@ impl Forwarder {
                     if question.query_type() == RecordType::A {
                         r.add_answer(Record::from_rdata(question.name().clone(), 60, RData::A(A(*addr))));
                     }
-                    r.set_response_code(ResponseCode::NoError);
+                    r.metadata.response_code = ResponseCode::NoError;
                 }
                 None => {
-                    r.set_response_code(ResponseCode::NXDomain);
+                    r.metadata.response_code = ResponseCode::NXDomain;
                 }
             }
             return r.to_vec().ok();
         }
 
-        let key: Key = (qname, u16::from(question.query_type()));
+        let key: Key = (qname, u16::from(question.query_type()), u16::from(question.query_class()));
         // ---- cache
         {
             let mut g = self.lock();
@@ -191,9 +202,9 @@ impl Forwarder {
                 let left = e.expires.saturating_duration_since(now).as_secs() as u32;
                 let mut ans = e.answer.clone();
                 let _ = e.inserted_ttl;
-                ans.set_id(q.id());
-                for rec in ans.answers_mut() {
-                    rec.set_ttl(left.min(rec.ttl()));
+                ans.metadata.id = q.metadata.id;
+                for rec in ans.answers.iter_mut() {
+                    rec.ttl = left.min(rec.ttl);
                 }
                 g.stats.cache_hits += 1;
                 return ans.to_vec().ok();
@@ -205,19 +216,28 @@ impl Forwarder {
             let g = self.lock();
             g.upstreams.iter().chain(g.fallback.iter()).copied().collect()
         };
+        // Upstream sees our own random ID, not the client's: a reply is accepted only with that ID and the same
+        // question, so a forged reply has to guess the ID as well as the source port.
+        let up_id = upstream_id();
+        let mut upstream_query = query.to_vec();
+        upstream_query[..2].copy_from_slice(&up_id.to_be_bytes()); // parsed above: at least a 12-byte header
         for server in servers {
             self.lock().stats.upstream_queries += 1;
-            match forward(query, server, self.cfg.upstream_timeout).await {
+            match forward(&upstream_query, server, self.cfg.upstream_timeout).await {
                 Some(resp) => {
                     let Ok(mut msg) = Message::from_vec(&resp) else { continue };
-                    if msg.id() != q.id() {
+                    if msg.metadata.id != up_id || !answers(&msg, &key) {
                         continue;
                     }
-                    if msg.response_code() == ResponseCode::ServFail {
+                    if msg.metadata.response_code == ResponseCode::ServFail {
                         continue;
                     }
-                    self.store(key, &msg);
-                    msg.set_id(q.id());
+                    // Only real answers are kept: a REFUSED / NOTIMP / FORMERR one client provoked must not be
+                    // served to every other client for the next 30 s.
+                    if matches!(msg.metadata.response_code, ResponseCode::NoError | ResponseCode::NXDomain) {
+                        self.store(key, &msg);
+                    }
+                    msg.metadata.id = q.metadata.id;
                     return msg.to_vec().ok();
                 }
                 None => continue,
@@ -225,15 +245,15 @@ impl Forwarder {
         }
         self.lock().stats.servfail += 1;
         let mut r = response_to(&q);
-        r.set_response_code(ResponseCode::ServFail);
+        r.metadata.response_code = ResponseCode::ServFail;
         r.to_vec().ok()
     }
 
     fn store(&self, key: Key, msg: &Message) {
-        let ttl = if msg.answers().is_empty() {
+        let ttl = if msg.answers.as_slice().is_empty() {
             NEGATIVE_TTL
         } else {
-            msg.answers().iter().map(|r| r.ttl()).min().unwrap_or(0).min(MAX_TTL)
+            msg.answers.as_slice().iter().map(|r| r.ttl).min().unwrap_or(0).min(MAX_TTL)
         };
         if ttl == 0 || self.cfg.cache_entries == 0 {
             return;
@@ -260,14 +280,32 @@ impl Forwarder {
     }
 }
 
+/// Does `msg` answer exactly the question `key` (one question, same name, type and class)?
+fn answers(msg: &Message, key: &Key) -> bool {
+    let [q] = msg.queries.as_slice() else { return false };
+    lower_fqdn(q.name()) == key.0 && u16::from(q.query_type()) == key.1 && u16::from(q.query_class()) == key.2
+}
+
+/// A fresh, unpredictable 16-bit ID for an upstream query (SipHash of a counter under per-thread random keys).
+fn upstream_id() -> u16 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static KEYS: RandomState = RandomState::new();
+    }
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    KEYS.with(|k| k.hash_one(n) as u16)
+}
+
 fn response_to(q: &Message) -> Message {
-    let mut r = Message::new();
-    r.set_id(q.id());
-    r.set_message_type(MessageType::Response);
-    r.set_op_code(OpCode::Query);
-    r.set_recursion_desired(q.recursion_desired());
-    r.set_recursion_available(true);
-    for qq in q.queries() {
+    let mut r = Message::new(0, MessageType::Query, OpCode::Query);
+    r.metadata.id = q.metadata.id;
+    r.metadata.message_type = MessageType::Response;
+    r.metadata.op_code = OpCode::Query;
+    r.metadata.recursion_desired = q.metadata.recursion_desired;
+    r.metadata.recursion_available = true;
+    for qq in q.queries.as_slice() {
         let mut qq = qq.clone();
         qq.set_query_class(DNSClass::IN);
         r.add_query(qq);
@@ -284,7 +322,7 @@ async fn forward(query: &[u8], server: SocketAddr, timeout: Duration) -> Option<
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(timeout, sock.recv(&mut buf)).await.ok()?.ok()?;
     buf.truncate(n);
-    let truncated = Message::from_vec(&buf).map(|m| m.truncated()).unwrap_or(false);
+    let truncated = Message::from_vec(&buf).map(|m| m.metadata.truncation).unwrap_or(false);
     if !truncated {
         return Some(buf);
     }
@@ -311,6 +349,7 @@ async fn forward_tcp(query: &[u8], server: SocketAddr) -> Option<Vec<u8>> {
 pub async fn serve_udp(sock: Arc<UdpSocket>, fwd: Arc<Forwarder>) -> std::io::Result<()> {
     let mut buf = vec![0u8; 4096];
     let mut errors = 0u32;
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_UDP_IN_FLIGHT));
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
             Ok(v) => {
@@ -333,12 +372,17 @@ pub async fn serve_udp(sock: Arc<UdpSocket>, fwd: Arc<Forwarder>) -> std::io::Re
         if !fwd.allows(peer.ip()) {
             continue; // not a LAN client: drop silently
         }
+        let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+            fwd.note_dropped(); // flooded: drop, the client retries
+            continue;
+        };
         let q = buf[..n].to_vec();
         let (s, f) = (Arc::clone(&sock), Arc::clone(&fwd));
         tokio::spawn(async move {
             if let Some(resp) = f.handle(&q).await {
                 let _ = s.send_to(&resp, peer).await;
             }
+            drop(permit);
         });
     }
 }
@@ -352,9 +396,11 @@ fn error_pause(consecutive: u32) -> Duration {
     if consecutive <= 1 { Duration::ZERO } else { Duration::from_millis(10u64 << consecutive.min(7)).min(Duration::from_secs(1)) }
 }
 
-/// Serve DNS over TCP (RFC 7766 framing), one task per connection, 10 s idle timeout.
+/// Serve DNS over TCP (RFC 7766 framing), one task per connection (at most `MAX_TCP_CONNECTIONS`); a client that
+/// stalls for 10 s anywhere in a query is closed.
 pub async fn serve_tcp(listener: TcpListener, fwd: Arc<Forwarder>) -> std::io::Result<()> {
     let mut errors = 0u32;
+    let open = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
     loop {
         let mut s = match listener.accept().await {
             Ok((s, peer)) => {
@@ -374,17 +420,22 @@ pub async fn serve_tcp(listener: TcpListener, fwd: Arc<Forwarder>) -> std::io::R
                 continue;
             }
         };
+        let Ok(permit) = Arc::clone(&open).try_acquire_owned() else {
+            fwd.note_dropped();
+            continue; // too many connections: close this one
+        };
         let f = Arc::clone(&fwd);
         tokio::spawn(async move {
+            let _permit = permit;
             loop {
                 let mut l = [0u8; 2];
-                let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut l)).await else {
+                let Ok(Ok(_)) = tokio::time::timeout(TCP_READ_TIMEOUT, s.read_exact(&mut l)).await else {
                     return;
                 };
                 let mut q = vec![0u8; usize::from(u16::from_be_bytes(l))];
-                if s.read_exact(&mut q).await.is_err() {
+                let Ok(Ok(_)) = tokio::time::timeout(TCP_READ_TIMEOUT, s.read_exact(&mut q)).await else {
                     return;
-                }
+                };
                 let Some(resp) = f.handle(&q).await else { return };
                 let Ok(len) = u16::try_from(resp.len()) else { return };
                 if s.write_all(&len.to_be_bytes()).await.is_err() || s.write_all(&resp).await.is_err() {
@@ -403,10 +454,10 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn query(name: &str, t: RecordType) -> Vec<u8> {
-        let mut m = Message::new();
-        m.set_id(0x4242);
-        m.set_message_type(MessageType::Query);
-        m.set_recursion_desired(true);
+        let mut m = Message::new(0, MessageType::Query, OpCode::Query);
+        m.metadata.id = 0x4242;
+        m.metadata.message_type = MessageType::Query;
+        m.metadata.recursion_desired = true;
         m.add_query(Query::query(Name::from_str(name).unwrap(), t));
         m.to_vec().unwrap()
     }
@@ -421,9 +472,9 @@ mod tests {
             let q = Message::from_vec(q).unwrap();
             let mut r = response_to(&q);
             if tc {
-                r.set_truncated(true);
+                r.metadata.truncation = true;
             } else {
-                r.add_answer(Record::from_rdata(q.queries()[0].name().clone(), ttl, RData::A(A(addr))));
+                r.add_answer(Record::from_rdata(q.queries.as_slice()[0].name().clone(), ttl, RData::A(A(addr))));
             }
             r.to_vec().unwrap()
         };
@@ -447,6 +498,40 @@ mod tests {
             }
         });
         (local, hits)
+    }
+
+    /// Fake UDP upstream answering with whatever `reply` builds from the query it got; records the query IDs.
+    async fn scripted_upstream(reply: fn(&Message) -> Message) -> (SocketAddr, Arc<Mutex<Vec<u16>>>) {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = udp.local_addr().unwrap();
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ids);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, p)) = udp.recv_from(&mut buf).await {
+                let q = Message::from_vec(&buf[..n]).unwrap();
+                seen.lock().unwrap().push(q.metadata.id);
+                let _ = udp.send_to(&reply(&q).to_vec().unwrap(), p).await;
+            }
+        });
+        (local, ids)
+    }
+
+    /// A reply that echoes the question exactly (class included), as a real server does.
+    fn echo(q: &Message, code: ResponseCode) -> Message {
+        let mut r = Message::new(0, MessageType::Query, OpCode::Query);
+        r.metadata.id = q.metadata.id;
+        r.metadata.message_type = MessageType::Response;
+        r.metadata.op_code = OpCode::Query;
+        r.metadata.response_code = code;
+        for qq in q.queries.as_slice() {
+            r.add_query(qq.clone());
+        }
+        r
+    }
+
+    fn code(resp: &[u8]) -> ResponseCode {
+        Message::from_vec(resp).unwrap().metadata.response_code
     }
 
     fn cfg(upstreams: Vec<SocketAddr>) -> ForwarderConfig {
@@ -478,9 +563,9 @@ mod tests {
     fn a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
         Message::from_vec(resp)
             .unwrap()
-            .answers()
+            .answers.as_slice()
             .iter()
-            .filter_map(|r| match r.data() {
+            .filter_map(|r| match &r.data {
                 RData::A(a) => Some(a.0),
                 _ => None,
             })
@@ -495,8 +580,8 @@ mod tests {
         let r = f.handle(&query("DEB.Lan.", RecordType::A)).await.unwrap();
         assert_eq!(a_answers(&r), vec![Ipv4Addr::new(192, 168, 2, 250)], "case-insensitive");
         let r = f.handle(&query("nope.lan.", RecordType::A)).await.unwrap();
-        assert_eq!(Message::from_vec(&r).unwrap().response_code(), ResponseCode::NXDomain);
-        assert_eq!(Message::from_vec(&r).unwrap().id(), 0x4242);
+        assert_eq!(Message::from_vec(&r).unwrap().metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(Message::from_vec(&r).unwrap().metadata.id, 0x4242);
     }
 
     #[tokio::test]
@@ -506,10 +591,10 @@ mod tests {
         let r = f.handle(&query("alexs-iphone.lan.", RecordType::A)).await.unwrap();
         assert_eq!(a_answers(&r), vec![Ipv4Addr::new(192, 168, 2, 17)]);
         let r = f.handle(&query("deb.lan.", RecordType::A)).await.unwrap();
-        assert_eq!(Message::from_vec(&r).unwrap().response_code(), ResponseCode::NXDomain, "replaced, not merged");
+        assert_eq!(Message::from_vec(&r).unwrap().metadata.response_code, ResponseCode::NXDomain, "replaced, not merged");
         f.set_local_names(&[]);
         let r = f.handle(&query("alexs-iphone.lan.", RecordType::A)).await.unwrap();
-        assert_eq!(Message::from_vec(&r).unwrap().response_code(), ResponseCode::NXDomain);
+        assert_eq!(Message::from_vec(&r).unwrap().metadata.response_code, ResponseCode::NXDomain);
     }
 
     #[tokio::test]
@@ -540,7 +625,7 @@ mod tests {
         let (phone, _) = upstream(Ipv4Addr::new(5, 6, 7, 8), 60, false).await;
         let f = Forwarder::new(cfg(vec![dead_addr]));
         let r = f.handle(&query("a.example.", RecordType::A)).await.unwrap();
-        assert_eq!(Message::from_vec(&r).unwrap().response_code(), ResponseCode::ServFail);
+        assert_eq!(Message::from_vec(&r).unwrap().metadata.response_code, ResponseCode::ServFail);
         f.set_fallback(vec![phone]);
         let r = f.handle(&query("a.example.", RecordType::A)).await.unwrap();
         assert_eq!(a_answers(&r), vec![Ipv4Addr::new(5, 6, 7, 8)]);
@@ -559,6 +644,62 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 7);
         assert!(f.handle(&[1, 2, 3]).await.is_none());
         assert_eq!(f.stats().dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn another_class_or_an_error_reply_never_poisons_the_cache() {
+        // Seen live: one CH-class query made the next normal lookup of that name fail for everyone.
+        fn reply(q: &Message) -> Message {
+            let qq = &q.queries.as_slice()[0];
+            if qq.query_class() != DNSClass::IN {
+                return echo(q, ResponseCode::NotImp);
+            }
+            if qq.name().to_ascii().starts_with("refused") {
+                return echo(q, ResponseCode::Refused);
+            }
+            let mut r = echo(q, ResponseCode::NoError);
+            r.add_answer(Record::from_rdata(qq.name().clone(), 300, RData::A(A(Ipv4Addr::new(7, 7, 7, 7)))));
+            r
+        }
+        let (up, ids) = scripted_upstream(reply).await;
+        let f = Forwarder::new(cfg(vec![up]));
+        let mut ch = Message::from_vec(&query("x.example.", RecordType::A)).unwrap();
+        ch.queries[0].set_query_class(DNSClass::CH);
+        let r = f.handle(&ch.to_vec().unwrap()).await.unwrap();
+        assert_eq!(code(&r), ResponseCode::NotImp);
+        let r = f.handle(&query("x.example.", RecordType::A)).await.unwrap();
+        assert_eq!(a_answers(&r), vec![Ipv4Addr::new(7, 7, 7, 7)], "the IN lookup is not served the CH answer");
+
+        assert_eq!(code(&f.handle(&query("refused.example.", RecordType::A)).await.unwrap()), ResponseCode::Refused);
+        f.handle(&query("refused.example.", RecordType::A)).await.unwrap();
+        assert_eq!(ids.lock().unwrap().len(), 4, "a REFUSED reply is not cached: asked upstream again");
+        assert_eq!(f.stats().cache_hits, 0);
+    }
+
+    #[tokio::test]
+    async fn replies_to_another_question_or_id_are_ignored_and_upstream_never_sees_the_client_id() {
+        fn other_name(q: &Message) -> Message {
+            let mut r = echo(q, ResponseCode::NoError);
+            r.queries[0].set_name(Name::from_str("bank.example.").unwrap());
+            r.add_answer(Record::from_rdata(Name::from_str("bank.example.").unwrap(), 300, RData::A(A(Ipv4Addr::new(6, 6, 6, 6)))));
+            r
+        }
+        fn other_id(q: &Message) -> Message {
+            let mut r = echo(q, ResponseCode::NoError);
+            r.metadata.id = q.metadata.id.wrapping_add(1);
+            r.add_answer(Record::from_rdata(q.queries.as_slice()[0].name().clone(), 300, RData::A(A(Ipv4Addr::new(6, 6, 6, 6)))));
+            r
+        }
+        for reply in [other_name as fn(&Message) -> Message, other_id] {
+            let (up, ids) = scripted_upstream(reply).await;
+            let f = Forwarder::new(cfg(vec![up]));
+            for _ in 0..4 {
+                let r = f.handle(&query("shop.example.", RecordType::A)).await.unwrap();
+                assert_eq!(code(&r), ResponseCode::ServFail, "a mismatched reply is never accepted");
+                assert_eq!(Message::from_vec(&r).unwrap().metadata.id, 0x4242, "the client gets its own ID back");
+            }
+            assert!(ids.lock().unwrap().iter().any(|id| *id != 0x4242), "upstream sees our random IDs, not the client's");
+        }
     }
 
     #[tokio::test]
