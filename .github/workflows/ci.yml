@@ -1,0 +1,91 @@
+# Checks for every pull request: the portable core and the Linux backend on Linux, everything on macOS.
+# Nothing is published here (releases: release.yml, on pushes to main).
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends nftables iproute2 dnsmasq-base desktop-file-utils
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # backend-macos has macOS-only examples; it is linted in the macos job
+      - name: Clippy
+        run: cargo clippy --workspace --exclude backend-macos --all-targets --locked -- -D warnings
+
+      - name: Scripts, Linux window, desktop entry, unit
+        run: |
+          set -eu
+          for s in scripts/*.sh; do bash -n "$s"; done
+          python3 -m py_compile linux/lanloom-panel
+          desktop-file-validate linux/dev.lanloom.Panel.desktop
+          grep -q '^ExecStart=/usr/local/libexec/lanloom/lanloomd$' deploy/lanloom.service
+
+      # The backend's own commands against the real ip / bridge / nft, in a throw-away network namespace.
+      - name: Linux backend, live in a network namespace
+        run: |
+          cargo build --locked -p backend-linux --example netns_probe
+          sudo unshare -nm sh -c 'mount -t sysfs sysfs /sys && exec target/debug/examples/netns_probe'
+
+      - name: Programs start
+        run: |
+          cargo build --locked -p lanloomd -p lanloom-dataplane
+          target/debug/lanloomctl help
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version && swift --version
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Test
+        run: |
+          cargo test --workspace --locked
+          scripts/clippy.sh
+
+      - name: Build app
+        run: scripts/make-app.sh

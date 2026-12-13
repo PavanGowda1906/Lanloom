@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lanloom
+GenericName=Phone tethering router
+Comment=Share the phone's USB tethering over a Wi-Fi hotspot and Ethernet
+Exec=/usr/local/bin/lanloom-panel
+Icon=network-wireless-hotspot
+Terminal=false
+Categories=Network;
+Keywords=hotspot;tethering;router;wifi;
+StartupWMClass=dev.lanloom.Panel

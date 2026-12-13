@@ -4,11 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Stub PlatformBackend for linux (M9/M10): inbox RNDIS discovery TBD; everything else Unsupported."
+description = "Linux PlatformBackend (M9): inbox RNDIS phone link, own bridge + hostapd + dnsmasq LAN, nftables NAT."
 
 [dependencies]
 platform.workspace = true
 tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

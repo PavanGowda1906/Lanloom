@@ -105,6 +105,9 @@ pub fn broker_alive(status_socket: &str) -> bool {
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// The configuration file on Linux (optional: without it the defaults apply).
+pub const LINUX_CONFIG: &str = "/etc/lanloom/config.toml";
+
 /// Where launchd sends the broker's output (both plists).
 pub const LOG_PATH: &str = "/var/log/lanloomd.log";
 
@@ -115,7 +118,8 @@ pub fn make_private(state_dir: &str, log: &str) {
     let _ = std::fs::create_dir_all(state_dir);
     for (path, mode) in [(state_dir, 0o700), (log, 0o600)] {
         let p = std::path::Path::new(path);
-        if p.exists()
+        if !path.is_empty()
+            && p.exists()
             && let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
         {
             tracing::warn!("making {path} private: {e}");

@@ -1,0 +1,52 @@
+# lanloom config for Linux (all keys optional; these are the defaults). Installed as /etc/lanloom/config.toml.
+# The hotspot's name, password and channel, and the ports shared to, are set with `lanloomctl`, not here.
+
+[phone]
+usb_serial = ""   # empty = automatic: the phone with USB tethering on; or pin one serial
+engine_placement = "dataplane"   # macOS only (Linux uses the kernel's RNDIS driver)
+hold_grace_secs = 30
+gateway_verify_timeout_ms = 500
+never_use = []  # USB serials Lanloom must never use, e.g. ["OTHERPHONESERIAL"]
+
+[dns]
+upstreams = ["1.1.1.1", "9.9.9.9"]  # resolvers for the devices on the LAN …
+phone_dns_fallback = true           # … with the phone's own DNS as fallback
+listen = "192.168.2.1"
+port = 53
+fallback_port = 5354   # used (with a redirect from port 53) when another resolver already holds port 53
+local_domain = "lan"
+local_records = []
+cache_entries = 2048
+
+[lan]
+bridge = ""   # empty = Lanloom's own bridge (lanloom0)
+primary_cidr = ["192.168.2.1", 24]   # the LAN: this machine's address on it and the subnet handed out by DHCP
+extra_nat_cidrs = []
+# Wired ports with their own network (devices with fixed addresses): they keep their address, Lanloom only
+# gives them the internet. Ports that should simply join the hotspot's network: `lanloomctl sharing on <port>`.
+wired = []
+
+[carrier]   # macOS only
+service_name = "TetherSource"
+ifname = "lo0"
+addr = ["172.20.42.42", 32]
+
+[loop_guard]
+# The phone's per-network Wi-Fi MAC on Lanloom's hotspot (phone: Wi-Fi › network details). Empty = no guard.
+phone_wifi_macs = []
+
+[power]
+lid_cutoff_percent = 20
+
+[ipc]
+ctl_socket = "/run/lanloom/ctl.sock"
+status_socket = "/run/lanloom/status.sock"
+state_dir = "/var/lib/lanloom"
+client_requirement = ""       # macOS only (code signature of the app)
+require_signature = false     # macOS only
+bootpd_leases = "/run/lanloom/dnsmasq.leases"   # the DHCP lease file (dnsmasq's, written by Lanloom's own instance)
+
+[dataplane]
+binary = ""              # empty = next to lanloomd
+drop_privileges = true
+sandbox = false          # macOS only

@@ -1,4 +1,5 @@
-//! Parser for bootpd's `/var/db/dhcpd_leases` (Internet Sharing). Used only to map the *configured* phone Wi-Fi
+//! Parser for the DHCP server's lease file: bootpd's `/var/db/dhcpd_leases` (macOS Internet Sharing) and dnsmasq's
+//! lease file (Linux, one lease per line). Gives device names and addresses, and maps the *configured* phone Wi-Fi
 //! MACs to IPs for the routing-loop guard (§5.3, revised: no default-deny, no adb lookup).
 
 use std::net::Ipv4Addr;
@@ -28,6 +29,16 @@ fn parse_hw(v: &str) -> Option<[u8; 6]> {
     (n == 6).then_some(out)
 }
 
+/// dnsmasq: `<expiry> <mac> <ip> <hostname or *> <client id or *>`. IPv6 leases (and the `duid` line) are skipped.
+fn parse_dnsmasq_line(line: &str) -> Option<LeaseEntry> {
+    let mut f = line.split_whitespace();
+    let expiry = f.next()?.parse().ok()?;
+    let mac = f.next().filter(|m| m.len() == 17).and_then(parse_hw)?;
+    let ip = f.next()?.parse().ok()?;
+    let name = f.next().filter(|n| *n != "*").map(str::to_owned);
+    Some(LeaseEntry { name, ip, mac, expiry })
+}
+
 pub fn parse(text: &str) -> Vec<LeaseEntry> {
     let mut out = Vec::new();
     let (mut name, mut ip, mut mac, mut expiry) = (None, None, None, 0u64);
@@ -41,7 +52,9 @@ pub fn parse(text: &str) -> Vec<LeaseEntry> {
                 }
             }
             _ => {
-                if let Some((k, v)) = line.split_once('=') {
+                if let Some(e) = parse_dnsmasq_line(line) {
+                    out.push(e);
+                } else if let Some((k, v)) = line.split_once('=') {
                     match k {
                         "name" => name = Some(v.to_owned()),
                         "ip_address" => ip = v.parse().ok(),
@@ -78,6 +91,20 @@ mod tests {
         let ips = guarded_ips(&e, &[[0xa2, 0x0b, 0xc3, 0x04, 0xe5, 0x06]]);
         assert_eq!(ips, vec![Ipv4Addr::new(192, 168, 2, 7)]);
         assert!(guarded_ips(&e, &[]).is_empty(), "nothing configured: nobody is blocked");
+    }
+
+    #[test]
+    fn parses_dnsmasq_leases() {
+        let e = parse(
+            "duid 00:01:00:01:2f:aa:bb:cc:24:fb:e3:3b:94:6d\n\
+             1765600000 a2:0b:c3:04:e5:06 192.168.2.17 Pixel-7 01:a2:0b:c3:04:e5:06\n\
+             1765600100 10:20:30:40:50:60 192.168.2.250 * *\n\
+             1765600200 1234 fd00::5 host 00:01\n\
+             not a lease line\n",
+        );
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!((e[0].name.as_deref(), e[0].ip, e[0].expiry), (Some("Pixel-7"), Ipv4Addr::new(192, 168, 2, 17), 1_765_600_000));
+        assert_eq!((e[1].name.as_deref(), e[1].mac), (None, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]));
     }
 
     #[test]

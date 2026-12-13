@@ -1,0 +1,25 @@
+# Lanloom on Linux: the root broker as a systemd service (PLAN.md §2.4). Installed by scripts/install-linux.sh.
+[Unit]
+Description=Lanloom router (phone USB tethering shared over Wi-Fi hotspot and Ethernet)
+Documentation=https://github.com/PavanGowda1906/Lanloom
+After=network.target NetworkManager.service firewalld.service
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/lanloom/lanloomd
+Restart=on-failure
+RestartSec=2
+# /run/lanloom (sockets, generated hostapd configuration, DHCP leases) and /var/lib/lanloom (settings, journals)
+RuntimeDirectory=lanloom
+StateDirectory=lanloom
+StateDirectoryMode=0700
+# SIGTERM goes to the broker only: it stops the hotspot and undoes its changes itself (bridge, nft table, route).
+KillMode=mixed
+TimeoutStopSec=20
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

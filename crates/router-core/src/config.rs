@@ -206,6 +206,22 @@ impl Default for PowerConfig {
         Self { lid_cutoff_percent: 20 }
     }
 }
+/// Linux: runtime files under `/run`, state under `/var/lib`; there is no code signature to check (the control
+/// socket belongs to the user at the console), and the lease file is dnsmasq's.
+#[cfg(target_os = "linux")]
+impl Default for IpcConfig {
+    fn default() -> Self {
+        Self {
+            ctl_socket: "/run/lanloom/ctl.sock".into(),
+            status_socket: "/run/lanloom/status.sock".into(),
+            state_dir: "/var/lib/lanloom".into(),
+            client_requirement: String::new(),
+            require_signature: false,
+            bootpd_leases: "/run/lanloom/dnsmasq.leases".into(),
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
 impl Default for IpcConfig {
     fn default() -> Self {
         Self {
@@ -355,10 +371,20 @@ mod tests {
 
 #[cfg(test)]
 mod example_file {
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn deploy_example_parses_and_matches_defaults() {
         let text = include_str!("../../../deploy/config.example.toml");
         let c = super::Config::parse(text).unwrap();
+        assert_eq!(c, super::Config::default());
+    }
+
+    /// The macOS example still parses everywhere (same schema).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deploy_examples_parse_and_the_linux_one_matches_defaults() {
+        super::Config::parse(include_str!("../../../deploy/config.example.toml")).unwrap();
+        let c = super::Config::parse(include_str!("../../../deploy/config.linux.example.toml")).unwrap();
         assert_eq!(c, super::Config::default());
     }
 }

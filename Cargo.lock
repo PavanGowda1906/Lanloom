@@ -23,8 +23,12 @@ dependencies = [
 name = "backend-linux"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "platform",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
