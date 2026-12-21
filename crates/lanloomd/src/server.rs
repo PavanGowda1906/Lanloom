@@ -50,12 +50,27 @@ pub struct ServerCtx {
     pub events: broadcast::Sender<Status>,
 }
 
+/// Connections served at once per socket (the app needs two or three): more are closed at once, so a local
+/// process opening thousands cannot exhaust the root broker's file descriptors.
+pub const MAX_CONNECTIONS: usize = 32;
+/// A read-only connection that neither asks nor subscribes for this long is closed.
+pub const IDLE_READONLY: Duration = Duration::from_secs(30);
+
 pub async fn serve(listener: UnixListener, ctx: ServerCtx) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((s, _)) => {
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    tracing::debug!("connection refused: {MAX_CONNECTIONS} already open");
+                    drop(s);
+                    continue;
+                };
                 let c = ctx.clone();
-                tokio::spawn(async move { connection(s, c).await });
+                tokio::spawn(async move {
+                    connection(s, c).await;
+                    drop(permit);
+                });
             }
             Err(e) => {
                 tracing::warn!("accept: {e}");
@@ -71,7 +86,11 @@ fn err(code: ErrorCode, m: &str) -> Response {
 
 async fn connection(stream: UnixStream, ctx: ServerCtx) {
     let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-    let peer = ctx.auth.identify(stream.as_raw_fd());
+    // The code-signature check can take a while: off the async workers, so slow checks cannot stall the broker.
+    // (`stream` outlives the blocking call, so the fd stays valid.)
+    let fd = stream.as_raw_fd();
+    let auth = Arc::clone(&ctx.auth);
+    let peer = tokio::task::spawn_blocking(move || auth.identify(fd)).await.ok().flatten();
     let may_mutate = peer.as_ref().is_some_and(|p| ctx.auth.may_mutate(p));
     // Every status this connection gets (answers and pushed events) is redacted unless the peer is root or the
     // console user: other local accounts only learn whether the router is up.
@@ -96,9 +115,17 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
     let mut buf = vec![0u8; 8192];
     let mut subscribed = false;
     'conn: loop {
-        let n = match rd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let read = rd.read(&mut buf);
+        let n = if ctx.readonly && !subscribed {
+            match tokio::time::timeout(IDLE_READONLY, read).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break, // closed, error, or idle
+            }
+        } else {
+            match read.await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            }
         };
         dec.feed(&buf[..n]);
         loop {

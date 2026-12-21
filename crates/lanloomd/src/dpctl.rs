@@ -140,6 +140,9 @@ impl DataplaneProc {
             return Err(format!("send fds: {e}"));
         }
         self.child = Some(child);
+        // The broker's loop writes to it: a data plane that stops reading (hung, or compromised) must not be able to
+        // freeze the root broker. A write that cannot finish within a second fails instead (and is logged).
+        let _ = ours.set_write_timeout(Some(std::time::Duration::from_secs(1)));
         self.ctl = Some(ours);
         self.dns_port = None;
         Ok(())

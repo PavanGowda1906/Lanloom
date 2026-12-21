@@ -148,7 +148,9 @@ fn phone_handle(net: &mut PhoneNet, frame: &[u8]) -> Vec<Vec<u8>> {
     net.dhcp_log.push(kind);
     let n = net.leases.len() as u8 + 1;
     let ip = *net.leases.entry(m.chaddr).or_insert_with(|| Ipv4Addr::new(0, 0, 0, n));
-    let ip = if in_subnet(net, ip) { ip } else { subnet_host(net, 1) };
+    // like a real DHCP server: never the gateway's own address
+    let first = if subnet_host(net, 1) == net.gw { subnet_host(net, 2) } else { subnet_host(net, 1) };
+    let ip = if in_subnet(net, ip) && ip != net.gw { ip } else { first };
     net.leases.insert(m.chaddr, ip);
     match kind {
         DhcpType::Discover => vec![server_dhcp(net, DhcpType::Offer, m.xid, m.chaddr, ip)],
@@ -396,7 +398,7 @@ async fn phone_reboot_new_subnet_falls_back_to_dhcp() {
     }
     let t0 = tokio::time::Instant::now();
     let _p2 = h.attach();
-    assert_eq!(h.report().await, up([10, 47, 3, 1], [10, 47, 3, 1], true));
+    assert_eq!(h.report().await, up([10, 47, 3, 2], [10, 47, 3, 1], true));
     let took = t0.elapsed();
     assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(4), "took {took:?}");
 }

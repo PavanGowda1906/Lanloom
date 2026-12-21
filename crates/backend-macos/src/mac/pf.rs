@@ -11,6 +11,25 @@ fn iface(name: &str) -> Result<&str, BackendError> {
     if ok { Ok(name) } else { Err(BackendError::Forbidden(format!("bad interface name {name:?}"))) }
 }
 
+/// pf port ranges covering 1–65535 except `keep` (e.g. "1:52, 54:66, 68:65535").
+fn ports_except(keep: &[u16]) -> String {
+    let mut k: Vec<u16> = keep.iter().copied().filter(|p| *p > 0).collect();
+    k.sort_unstable();
+    k.dedup();
+    let mut out = Vec::new();
+    let mut from: u32 = 1;
+    for p in k.iter().map(|p| u32::from(*p)) {
+        if p > from {
+            out.push(if p - 1 == from { from.to_string() } else { format!("{from}:{}", p - 1) });
+        }
+        from = p + 1;
+    }
+    if from <= 65535 {
+        out.push(if from == 65535 { "65535".into() } else { format!("{from}:65535") });
+    }
+    out.join(", ")
+}
+
 fn net(a: Ipv4Addr, p: u8) -> String {
     let mask = if p == 0 { 0 } else { u32::MAX << (32 - u32::from(p.min(32))) };
     format!("{}/{}", Ipv4Addr::from(u32::from(a) & mask), p.min(32))
@@ -79,6 +98,12 @@ pub fn generate(plan: &FirewallPlan, wired: &[String], ext_ifindex: Option<u32>)
             // Nothing on the phone's side (the phone, its apps, its network) may open a connection to the Mac.
             // Replies to the Mac's own and the hotspot's connections carry ACK and are not matched.
             let _ = writeln!(s, "block drop in quick on {ext} inet proto tcp from any to any flags S/SA");
+            // Nor pose as a hotspot device (e.g. to use the DNS forwarder to reflect at one), nor send to hotspot
+            // devices directly: replies to their connections match NAT state and never reach these rules.
+            let _ = writeln!(s, "block drop in quick on {ext} inet from <lanloom_lan> to any");
+            let _ = writeln!(s, "block drop in quick on {ext} inet from any to <lanloom_lan>");
+            // The phone link is IPv4-only.
+            let _ = writeln!(s, "block drop in quick on {ext} inet6 all");
         }
         let dns_port = plan.dns_redirect.map_or(53, |(_, p)| p);
         if let Some(allowed) = &n.mac_shield {
@@ -95,6 +120,15 @@ pub fn generate(plan: &FirewallPlan, wired: &[String], ext_ifindex: Option<u32>)
             // reach the Mac over IPv4.)
             for to in ["self".to_owned(), format!("({lan})")] {
                 let _ = writeln!(s, "block return in quick on {lan_set} inet6 proto tcp from any to {to} flags S/SA");
+            }
+            // UDP as well (NetBIOS 137/138, Kerberos 88, other apps' own services): LAN devices keep only what the
+            // LAN needs from the Mac — DHCP 67, DNS (53 and the forwarder's port), mDNS 5353 (Bonjour between
+            // devices) and, over IPv6, DHCPv6 547.
+            let v4 = ports_except(&[53, 67, 5353, dns_port]);
+            let v6 = ports_except(&[53, 547, 5353]);
+            for to in ["self".to_owned(), format!("({lan})")] {
+                let _ = writeln!(s, "block return in quick on {lan_set} inet proto udp from {from} to {to} port {{ {v4} }}");
+                let _ = writeln!(s, "block return in quick on {lan_set} inet6 proto udp from any to {to} port {{ {v6} }}");
             }
         }
         if let Some((a, p)) = n.phone_net {
@@ -168,6 +202,9 @@ pass in quick on { bridge100 en11 } inet proto udp from 0.0.0.0 port 68 to 255.2
 pass in quick on { bridge100 en11 } inet proto udp from 0.0.0.0 port 68 to (bridge100) port 67 no state\n\
 block drop in quick on { bridge100 en11 } inet from ! <lanloom_src> to any\n\
 block drop in quick on feth0 inet proto tcp from any to any flags S/SA\n\
+block drop in quick on feth0 inet from <lanloom_lan> to any\n\
+block drop in quick on feth0 inet from any to <lanloom_lan>\n\
+block drop in quick on feth0 inet6 all\n\
 block drop in quick on { bridge100 en11 } inet from <lanloom_lan> to 10.136.188.0/24\n\
 block drop in quick on ! lo0 proto { udp tcp } from ! <lanloom_lan> to self port 5354\n\
 pass in quick on bridge100 inet from <lanloom_lan> to ! <lanloom_lan> flags any keep state rtable 34\n\
@@ -227,6 +264,11 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
         // IPv6 too: the LAN has link-local and ULA addresses where the Mac's services listen
         assert!(r.contains("block return in quick on { bridge100 } inet6 proto tcp from any to self flags S/SA"));
         assert!(r.contains("block return in quick on { bridge100 } inet6 proto tcp from any to (bridge100) flags S/SA"));
+        // UDP: everything but DHCP, DNS and mDNS (IPv6: DNS, DHCPv6, mDNS)
+        assert!(r.contains("block return in quick on { bridge100 } inet proto udp from any to self port { 1:52, 54:66, 68:5352, 5354:65535 }"), "{r}");
+        assert!(r.contains("block return in quick on { bridge100 } inet6 proto udp from any to (bridge100) port { 1:52, 54:546, 548:5352, 5354:65535 }"));
+        let shield = r.find("inet proto udp from any to self").unwrap();
+        assert!(r.find("from 0.0.0.0 port 68").unwrap() < shield, "first-time DHCP is passed before any shield");
         assert!(!r.contains("lanloom_wired"));
         assert!(r.contains("from ! <lanloom_lan> to self port 53\n"), "the DNS guard also covers the forwarder on 53");
 
@@ -266,6 +308,14 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
 
     /// Routing off, the Mac online through the phone: the phone's side still cannot open connections to the Mac,
     /// and nothing else is loaded (no NAT, no LAN rules, no DNS redirect).
+    #[test]
+    fn port_ranges_leave_exactly_the_kept_ports() {
+        assert_eq!(ports_except(&[53, 67, 5353, 53]), "1:52, 54:66, 68:5352, 5354:65535");
+        assert_eq!(ports_except(&[1, 65535]), "2:65534");
+        assert_eq!(ports_except(&[2, 65534]), "1, 3:65533, 65535");
+        assert_eq!(ports_except(&[]), "1:65535");
+    }
+
     #[test]
     fn not_sharing_keeps_only_the_phone_side_guard() {
         let p = FirewallPlan { lan_ifname: String::new(), dns_redirect: None, nat: None, uplink_guard: Some("feth0".into()) };

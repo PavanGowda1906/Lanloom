@@ -907,3 +907,34 @@ async fn battery_idle_releases_the_awake_hold_and_lid_mode_power_never_does() {
     assert_eq!(sleeps(&b), before, "no sleep at shutdown");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Any local account may open the status socket: a flood of idle connections must neither exhaust the root broker
+/// nor lock the app out once they go away.
+#[tokio::test]
+async fn a_connection_flood_is_capped_and_the_broker_keeps_answering() {
+    use tokio::io::AsyncReadExt;
+    let e = start(uid()).await;
+    let mut flood = Vec::new();
+    for _ in 0..(lanloomd::server::MAX_CONNECTIONS + 8) {
+        flood.push(tokio::net::UnixStream::connect(&e.status).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // the ones over the cap were closed at once (read returns 0)
+    let mut closed = 0;
+    for s in flood.iter_mut() {
+        let mut b = [0u8; 1];
+        if let Ok(Ok(0)) = tokio::time::timeout(Duration::from_millis(20), s.read(&mut b)).await {
+            closed += 1;
+        }
+    }
+    assert_eq!(closed, 8, "exactly the connections over the cap are refused");
+    // the control socket has its own slots: the app still gets through during the flood
+    let mut c = Client::connect(&e.ctl).await;
+    assert!(matches!(c.call(Request::GetStatus).await, Response::Status(_)));
+    // once the flood goes away, the status socket serves again
+    drop(flood);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut s = Client::connect(&e.status).await;
+    assert!(matches!(s.call(Request::GetStatus).await, Response::Status(_)));
+    let _ = std::fs::remove_dir_all(&e.dir);
+}

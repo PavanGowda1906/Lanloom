@@ -173,13 +173,28 @@ fn plan_uplink<'a>(
     actions: &mut Vec<Action>,
     faults: &mut Vec<Fault>,
 ) -> (Option<UplinkKey>, bool, bool, Option<&'a platform::WifiUplink>) {
+    let in_lan = |a: Ipv4Addr, p: u8| {
+        o.lan_cidrs.iter().any(|(n, lp)| {
+            let p = p.min(*lp);
+            network(*n, p) == network(a, p)
+        })
+    };
     let up = match &o.phone {
+        // The phone's network must not overlap the hotspot's (its routes would capture hotspot traffic), and its
+        // DNS servers must not point into the hotspot (the Mac's own lookups would go to a hotspot device).
+        PhoneLinkState::Up { addr, prefix, .. } if in_lan(*addr, *prefix) => {
+            faults.push(Fault::BackendError(format!(
+                "The phone's network {}/{prefix} overlaps the hotspot's: not used",
+                network(*addr, *prefix)
+            )));
+            None
+        }
         PhoneLinkState::Up { ifname, addr, prefix, gateway, dns, .. } => Some(UplinkKey {
             ifname: ifname.clone(),
             addr: *addr,
             prefix: *prefix,
             gateway: *gateway,
-            phone_dns: dns.clone(),
+            phone_dns: dns.iter().copied().filter(|d| !in_lan(*d, 32)).collect(),
         }),
         _ => None,
     };
@@ -811,6 +826,49 @@ mod tests {
         // the phone gone with Routing off: no uplink, so no guard either
         let p = plan(&d, &Observed { phone: PhoneLinkState::Absent, ..Default::default() }, &done, 20);
         assert!(p.actions.contains(&Action::ClearFirewall) && p.actions.contains(&Action::RemoveUplink), "{:?}", p.actions);
+    }
+
+    #[test]
+    fn a_phone_network_overlapping_the_hotspot_or_pointing_dns_into_it_is_refused() {
+        let d = Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() };
+        let lan = vec![(Ipv4Addr::new(192, 168, 2, 1), 24)];
+        let hostile = PhoneLinkState::Up {
+            ifname: "feth0".into(),
+            addr: Ipv4Addr::new(192, 168, 2, 77),
+            prefix: 24,
+            gateway: Ipv4Addr::new(192, 168, 2, 1),
+            dns: vec![],
+            readdressed: false,
+        };
+        let p = plan(&d, &Observed { phone: hostile, lan_cidrs: lan.clone(), ..Default::default() }, &started(), 20);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::InstallUplink(_))), "{:?}", p.actions);
+        assert!(p.faults.iter().any(|f| matches!(f, Fault::BackendError(e) if e.contains("overlaps the hotspot"))));
+        // a wider phone prefix that contains the hotspot's subnet is an overlap too
+        let wide = PhoneLinkState::Up {
+            ifname: "feth0".into(),
+            addr: Ipv4Addr::new(192, 168, 9, 5),
+            prefix: 16,
+            gateway: Ipv4Addr::new(192, 168, 9, 1),
+            dns: vec![],
+            readdressed: false,
+        };
+        let p = plan(&d, &Observed { phone: wide, lan_cidrs: lan.clone(), ..Default::default() }, &started(), 20);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::InstallUplink(_))));
+        // DNS pointing at a hotspot device is dropped, the rest kept
+        let dns = PhoneLinkState::Up {
+            ifname: "feth0".into(),
+            addr: Ipv4Addr::new(10, 136, 188, 1),
+            prefix: 24,
+            gateway: Ipv4Addr::new(10, 136, 188, 61),
+            dns: vec![Ipv4Addr::new(192, 168, 2, 50), Ipv4Addr::new(10, 136, 188, 61)],
+            readdressed: false,
+        };
+        let p = plan(&d, &Observed { phone: dns, lan_cidrs: lan, ..Default::default() }, &started(), 20);
+        let k = p.actions.iter().find_map(|a| match a {
+            Action::InstallUplink(k) => Some(k.clone()),
+            _ => None,
+        });
+        assert_eq!(k.map(|k| k.phone_dns), Some(vec![Ipv4Addr::new(10, 136, 188, 61)]));
     }
 
     #[test]

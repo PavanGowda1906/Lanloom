@@ -93,6 +93,20 @@ fn apply(report: LinkReport, ifname: &str, applied: &Mutex<Applied>, state: &wat
     };
     match report {
         LinkReport::Up { addr, prefix, gateway, dns, readdressed } => {
+            // Root installs this: the report comes from the phone (via the engine, possibly in the less trusted data
+            // plane), so it is checked here, where it is applied.
+            let dns = match platform::check_phone_lease(addr, prefix, gateway, &dns) {
+                Ok(d) => d,
+                Err(why) => {
+                    tracing::error!("the phone offered an unusable network ({why}): not applied");
+                    drop_scoped(ifname, &mut a);
+                    if let Some((old, _)) = a.addr.take() {
+                        let _ = sys::remove_address(ifname, old);
+                    }
+                    state.send_replace(PhoneLinkState::Absent);
+                    return;
+                }
+            };
             if a.addr != Some((addr, prefix)) {
                 drop_scoped(ifname, &mut a);
                 if let Some((old, _)) = a.addr.take()

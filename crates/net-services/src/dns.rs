@@ -18,6 +18,44 @@ pub const MAX_UDP_IN_FLIGHT: usize = 256;
 pub const MAX_TCP_CONNECTIONS: usize = 32;
 /// A TCP client must send each length prefix and query within this.
 const TCP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// One client's share: a single hotspot device must not be able to take every slot and deny DNS to the others.
+pub const MAX_UDP_PER_CLIENT: usize = 32;
+pub const MAX_TCP_PER_CLIENT: usize = 4;
+/// A TCP connection is closed after this long however it trickles (one query every 9 s would hold it for ever).
+pub const TCP_MAX_LIFETIME: Duration = Duration::from_secs(60);
+/// Larger answers are passed on but not cached (2048 of them could otherwise hold ~130 MB).
+pub const MAX_CACHED_ANSWER: usize = 4096;
+
+/// Per-client counters (in-flight UDP queries or open TCP connections).
+#[derive(Default)]
+struct PerClient(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
+
+/// One slot of one client, released on drop.
+struct ClientSlot(Arc<PerClient>, std::net::IpAddr);
+
+impl PerClient {
+    fn take(self: &Arc<Self>, ip: std::net::IpAddr, max: usize) -> Option<ClientSlot> {
+        let mut m = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = m.entry(ip).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(ClientSlot(Arc::clone(self), ip))
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ForwarderConfig {
@@ -192,8 +230,11 @@ impl Forwarder {
         }
 
         let key: Key = (qname, u16::from(question.query_type()), u16::from(question.query_class()));
+        // Only ordinary recursive queries share the cache: an answer to one client's "no recursion" or "skip
+        // DNSSEC checks" query must not be served to everyone else.
+        let cacheable = q.metadata.recursion_desired && !q.metadata.checking_disabled;
         // ---- cache
-        {
+        if cacheable {
             let mut g = self.lock();
             let now = Instant::now();
             if let Some(e) = g.cache.get(&key)
@@ -234,7 +275,10 @@ impl Forwarder {
                     }
                     // Only real answers are kept: a REFUSED / NOTIMP / FORMERR one client provoked must not be
                     // served to every other client for the next 30 s.
-                    if matches!(msg.metadata.response_code, ResponseCode::NoError | ResponseCode::NXDomain) {
+                    if cacheable
+                        && resp.len() <= MAX_CACHED_ANSWER
+                        && matches!(msg.metadata.response_code, ResponseCode::NoError | ResponseCode::NXDomain)
+                    {
                         self.store(key, &msg);
                     }
                     msg.metadata.id = q.metadata.id;
@@ -350,6 +394,7 @@ pub async fn serve_udp(sock: Arc<UdpSocket>, fwd: Arc<Forwarder>) -> std::io::Re
     let mut buf = vec![0u8; 4096];
     let mut errors = 0u32;
     let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_UDP_IN_FLIGHT));
+    let per_client = Arc::new(PerClient::default());
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
             Ok(v) => {
@@ -372,6 +417,10 @@ pub async fn serve_udp(sock: Arc<UdpSocket>, fwd: Arc<Forwarder>) -> std::io::Re
         if !fwd.allows(peer.ip()) {
             continue; // not a LAN client: drop silently
         }
+        let Some(slot) = per_client.take(peer.ip(), MAX_UDP_PER_CLIENT) else {
+            fwd.note_dropped(); // this client has its share in flight already
+            continue;
+        };
         let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
             fwd.note_dropped(); // flooded: drop, the client retries
             continue;
@@ -383,6 +432,7 @@ pub async fn serve_udp(sock: Arc<UdpSocket>, fwd: Arc<Forwarder>) -> std::io::Re
                 let _ = s.send_to(&resp, peer).await;
             }
             drop(permit);
+            drop(slot);
         });
     }
 }
@@ -401,14 +451,19 @@ fn error_pause(consecutive: u32) -> Duration {
 pub async fn serve_tcp(listener: TcpListener, fwd: Arc<Forwarder>) -> std::io::Result<()> {
     let mut errors = 0u32;
     let open = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
+    let per_client = Arc::new(PerClient::default());
     loop {
-        let mut s = match listener.accept().await {
+        let (mut s, slot) = match listener.accept().await {
             Ok((s, peer)) => {
                 errors = 0;
                 if !fwd.allows(peer.ip()) {
                     continue; // not a LAN client: close at once
                 }
-                s
+                let Some(slot) = per_client.take(peer.ip(), MAX_TCP_PER_CLIENT) else {
+                    fwd.note_dropped();
+                    continue; // this client has its share open already
+                };
+                (s, slot)
             }
             Err(e) => {
                 // EMFILE / ECONNABORTED etc.: keep listening.
@@ -427,7 +482,12 @@ pub async fn serve_tcp(listener: TcpListener, fwd: Arc<Forwarder>) -> std::io::R
         let f = Arc::clone(&fwd);
         tokio::spawn(async move {
             let _permit = permit;
+            let _slot = slot;
+            let deadline = tokio::time::Instant::now() + TCP_MAX_LIFETIME;
             loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
                 let mut l = [0u8; 2];
                 let Ok(Ok(_)) = tokio::time::timeout(TCP_READ_TIMEOUT, s.read_exact(&mut l)).await else {
                     return;
@@ -595,6 +655,38 @@ mod tests {
         f.set_local_names(&[]);
         let r = f.handle(&query("alexs-iphone.lan.", RecordType::A)).await.unwrap();
         assert_eq!(Message::from_vec(&r).unwrap().metadata.response_code, ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn queries_with_unusual_flags_are_neither_cached_nor_served_from_cache() {
+        let (up, hits) = upstream(Ipv4Addr::new(93, 184, 216, 34), 300, false).await;
+        let f = Forwarder::new(cfg(vec![up]));
+        let odd = |rd: bool, cd: bool| {
+            let mut m = Message::from_vec(&query("example.com.", RecordType::A)).unwrap();
+            m.metadata.recursion_desired = rd;
+            m.metadata.checking_disabled = cd;
+            m.to_vec().unwrap()
+        };
+        f.handle(&odd(false, false)).await.unwrap(); // RD=0
+        f.handle(&odd(true, true)).await.unwrap(); // CD=1
+        assert_eq!(f.lock().cache.len(), 0, "never cached for everyone");
+        f.handle(&query("example.com.", RecordType::A)).await.unwrap();
+        f.handle(&odd(true, true)).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "an odd query always goes upstream, never served from the cache");
+        assert_eq!(f.stats().cache_hits, 0);
+    }
+
+    #[test]
+    fn one_client_cannot_take_every_slot() {
+        let pc = Arc::new(PerClient::default());
+        let a: std::net::IpAddr = Ipv4Addr::new(192, 168, 2, 10).into();
+        let b: std::net::IpAddr = Ipv4Addr::new(192, 168, 2, 11).into();
+        let held: Vec<_> = (0..MAX_TCP_PER_CLIENT).map(|_| pc.take(a, MAX_TCP_PER_CLIENT).unwrap()).collect();
+        assert!(pc.take(a, MAX_TCP_PER_CLIENT).is_none(), "a's share is used up");
+        assert!(pc.take(b, MAX_TCP_PER_CLIENT).is_some(), "b still gets in");
+        drop(held);
+        assert!(pc.take(a, MAX_TCP_PER_CLIENT).is_some(), "freed when a's queries finish");
+        assert!(pc.0.lock().unwrap().len() <= 1, "no entries left behind for gone clients");
     }
 
     #[tokio::test]

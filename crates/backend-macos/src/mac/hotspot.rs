@@ -308,7 +308,7 @@ pub fn service_id(name: &str, device: &str) -> Option<String> {
     matching.iter().find(|id| in_set.contains(id)).or(matching.first()).cloned()
 }
 
-/// Point Internet Sharing's "Share your connection from" at a service (`NAT.PrimaryService` and
+/// Point Internet Sharing's "Share your connection from" at a service (and keep NAT-PMP off) (`NAT.PrimaryService` and
 /// `NAT.PrimaryInterface`, written the way System Settings writes them for TetherSource), root. Ok(true) if it
 /// changed anything; a no-op otherwise (the preferences watcher fires on every commit, so never write the same).
 pub fn point_sharing_at(service_id: &str, device: &str, name: &str) -> Result<bool, String> {
@@ -317,7 +317,8 @@ pub fn point_sharing_at(service_id: &str, device: &str, name: &str) -> Result<bo
     let cur_iface = cur.as_ref().and_then(|d| dict_dict(d, "PrimaryInterface"));
     let same = cur.as_ref().and_then(|d| dict_str(d, "PrimaryService")).as_deref() == Some(service_id)
         && cur_iface.as_ref().and_then(|i| dict_str(i, "Device")).as_deref() == Some(device)
-        && cur_iface.as_ref().and_then(|i| dict_str(i, "PrimaryUserReadable")).as_deref() == Some(name);
+        && cur_iface.as_ref().and_then(|i| dict_str(i, "PrimaryUserReadable")).as_deref() == Some(name)
+        && cur.as_ref().and_then(|d| dict_num(d, "NatPortMapDisabled")) == Some(1);
     if same {
         return Ok(false);
     }
@@ -331,6 +332,9 @@ pub fn point_sharing_at(service_id: &str, device: &str, name: &str) -> Result<bo
     ]);
     d.set(CFString::new("PrimaryInterface"), iface.as_CFType());
     d.set(CFString::new("PrimaryService"), CFString::new(service_id).as_CFType());
+    // No NAT-PMP / port mapping: hotspot devices may not ask the Mac to open ports (Lanloom's own NAT carries
+    // their traffic anyway).
+    d.set(CFString::new("NatPortMapDisabled"), CFNumber::from(1i32).as_CFType());
     p.set_commit_apply("NAT", &d)?;
     Ok(true)
 }

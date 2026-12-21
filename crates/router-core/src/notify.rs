@@ -18,6 +18,9 @@ pub const SETTLE: Duration = Duration::from_secs(5);
 pub const WAKE_QUIET: Duration = Duration::from_secs(60);
 /// Notices kept in the status (the app shows those it has not shown yet).
 pub const KEEP: usize = 20;
+/// Devices remembered as "seen". A client cycling random MACs could otherwise grow `devices.json` (rewritten on
+/// every new MAC) and the "new device" notices without end; once full, unknown MACs are neither stored nor announced.
+pub const MAX_SEEN: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +115,16 @@ impl Notifier {
 
     pub fn notices(&self) -> Vec<Notice> {
         self.queue.iter().cloned().collect()
+    }
+
+    /// Add a MAC to `seen` (true if it was new); a full list stays as it is.
+    fn remember(&mut self, mac: &str) -> bool {
+        if self.seen.contains(mac) || self.seen.len() >= MAX_SEEN {
+            return false;
+        }
+        self.seen.insert(mac.to_owned());
+        self.seen_dirty = true;
+        true
     }
 
     /// New devices were added to `seen` since the last call.
@@ -242,9 +255,7 @@ impl Notifier {
         if !up || waking {
             self.present = None;
             for d in s.devices.iter().filter(|d| d.online) {
-                if self.seen.insert(d.mac.clone()) {
-                    self.seen_dirty = true;
-                }
+                self.remember(&d.mac);
             }
             return self.finish_lid_and_count(s, unix_ms, before);
         }
@@ -255,11 +266,9 @@ impl Notifier {
         let before_online = self.present.take().unwrap_or_default();
         for d in s.devices.iter().filter(|d| d.online) {
             let ip = d.ip.as_deref().map(|i| format!(" ({i})")).unwrap_or_default();
-            let new = self.seen.insert(d.mac.clone());
-            if new {
-                self.seen_dirty = true;
-            }
-            if quiet || first_run || before_online.contains_key(&d.mac) {
+            let full = self.seen.len() >= MAX_SEEN && !self.seen.contains(&d.mac);
+            let new = self.remember(&d.mac);
+            if quiet || first_run || full || before_online.contains_key(&d.mac) {
                 continue;
             }
             if new {
@@ -270,7 +279,8 @@ impl Notifier {
         }
         if !quiet {
             for (mac, name) in &before_online {
-                if !now_online.contains_key(mac) {
+                // never announced as joined (the seen list was full): not announced as leaving either
+                if !now_online.contains_key(mac) && self.seen.contains(mac) {
                     self.push(unix_ms, NoticeKind::DeviceLeft, format!("{name} left"), format!("{name} disconnected from the hotspot."));
                 }
             }
@@ -409,6 +419,23 @@ mod tests {
         let off = Status { state: Some(RouterState::Off), ..Default::default() };
         assert!(run(&mut n, t, 10, &off).is_empty());
         assert!(run(&mut n, t, 100, &off).is_empty());
+    }
+
+    #[test]
+    fn a_mac_cycling_client_cannot_grow_the_seen_list_or_flood_notices() {
+        let dev = |i: usize| DeviceView { mac: format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256), name: "x".into(), online: true, ..Default::default() };
+        let full: BTreeSet<String> = (0..MAX_SEEN).map(|i| format!("seen-{i}")).collect();
+        let mut n = Notifier::new(full);
+        let t = Instant::now();
+        let mut s = st(UP, vec![], true);
+        run(&mut n, t, 0, &s);
+        for i in 0..50 {
+            s.devices = vec![dev(i)];
+            let k = run(&mut n, t, 1 + i as u64, &s);
+            assert!(k.is_empty(), "no joined / left notices for MACs it cannot remember: {k:?}");
+        }
+        assert_eq!(n.seen.len(), MAX_SEEN, "the list does not grow");
+        assert!(!n.take_seen_dirty(), "nothing to rewrite on disk");
     }
 
     #[test]

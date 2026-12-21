@@ -136,6 +136,41 @@ impl PhoneLinkSpec {
     }
 }
 
+/// The phone's DHCP answer is untrusted input that root turns into an interface address and a route: refuse what
+/// no tethering phone would hand out (loopback, multicast, reserved, link-local, broadcast, Lanloom's own carrier
+/// address, a prefix outside /8–/30, a gateway outside the subnet or equal to the address). Returns the DNS
+/// servers worth using (same rules, at most 4), or why the lease is refused.
+pub fn check_phone_lease(addr: Ipv4Addr, prefix: u8, gateway: Ipv4Addr, dns: &[Ipv4Addr]) -> std::result::Result<Vec<Ipv4Addr>, String> {
+    let host_ok = |a: Ipv4Addr| {
+        !(a.is_unspecified()
+            || a.is_loopback()
+            || a.is_multicast()
+            || a.is_broadcast()
+            || a.is_link_local()
+            || a.octets()[0] == 0
+            || a.octets()[0] >= 240
+            || a == Ipv4Addr::new(172, 20, 42, 42))
+    };
+    if !(8..=30).contains(&prefix) {
+        return Err(format!("prefix /{prefix}"));
+    }
+    if !host_ok(addr) {
+        return Err(format!("address {addr}"));
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let net = u32::from(addr) & mask;
+    let bcast = net | !mask;
+    let a = u32::from(addr);
+    if a == net || a == bcast {
+        return Err(format!("address {addr} is the network or broadcast address of /{prefix}"));
+    }
+    let g = u32::from(gateway);
+    if !host_ok(gateway) || gateway == addr || g & mask != net || g == net || g == bcast {
+        return Err(format!("gateway {gateway} for {addr}/{prefix}"));
+    }
+    Ok(dns.iter().copied().filter(|d| host_ok(*d)).take(4).collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PhoneLinkState {
     /// No device with the pinned serial.
@@ -565,4 +600,25 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// up is left in place instead of being torn down and re-created: on macOS, disabling TetherSource makes
     /// Internet Sharing stop, so a broker restart must not do it.
     fn recover_from_crash(&self, resume: bool) -> impl Future<Output = Result<RecoveryReport>> + Send;
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn hostile_phone_leases_are_refused() {
+        let ip = Ipv4Addr::new;
+        assert_eq!(check_phone_lease(ip(10, 136, 188, 1), 24, ip(10, 136, 188, 61), &[ip(10, 136, 188, 61)]), Ok(vec![ip(10, 136, 188, 61)]));
+        assert!(check_phone_lease(ip(192, 168, 42, 129), 24, ip(192, 168, 42, 129), &[]).is_err(), "gateway = address");
+        assert!(check_phone_lease(ip(127, 0, 0, 2), 8, ip(127, 0, 0, 1), &[]).is_err(), "loopback");
+        assert!(check_phone_lease(ip(10, 0, 0, 5), 1, ip(10, 0, 0, 1), &[]).is_err(), "a /1 would swallow half the internet");
+        assert!(check_phone_lease(ip(10, 0, 0, 5), 24, ip(10, 0, 1, 1), &[]).is_err(), "gateway off the subnet");
+        assert!(check_phone_lease(ip(224, 0, 0, 5), 24, ip(224, 0, 0, 1), &[]).is_err(), "multicast");
+        assert!(check_phone_lease(ip(10, 0, 0, 0), 24, ip(10, 0, 0, 1), &[]).is_err(), "network address");
+        assert!(check_phone_lease(ip(172, 20, 42, 42), 24, ip(172, 20, 42, 1), &[]).is_err(), "Lanloom's carrier address");
+        let dns = [ip(127, 0, 0, 1), ip(0, 0, 0, 0), ip(8, 8, 8, 8), ip(224, 0, 0, 251), ip(1, 1, 1, 1), ip(9, 9, 9, 9), ip(8, 8, 4, 4), ip(4, 2, 2, 2)];
+        let kept = check_phone_lease(ip(10, 0, 0, 5), 24, ip(10, 0, 0, 1), &dns).unwrap();
+        assert_eq!(kept, vec![ip(8, 8, 8, 8), ip(1, 1, 1, 1), ip(9, 9, 9, 9), ip(8, 8, 4, 4)], "junk dropped, at most four");
+    }
 }

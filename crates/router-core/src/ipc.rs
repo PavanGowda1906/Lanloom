@@ -304,6 +304,41 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    /// A hotspot client cycling MACs with the longest names must never push the status past one frame (the app
+    /// would silently stop getting updates): every list in it is capped.
+    #[test]
+    fn worst_case_status_fits_one_frame() {
+        let long = "🛰".repeat(crate::devices::MAX_NAME); // 4 bytes per char in JSON
+        let devices = (0..crate::devices::MAX_DEVICES)
+            .map(|i| DeviceView {
+                mac: format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256),
+                name: long.clone(),
+                announced_name: Some(long.clone()),
+                custom_name: true,
+                ip: Some(format!("192.168.2.{}", i + 2)),
+                online: true,
+                idle_secs: u32::MAX,
+                wired: false,
+                blocked: true,
+            })
+            .collect();
+        let notices = (0..crate::notify::KEEP)
+            .map(|i| crate::notify::Notice {
+                id: u64::MAX - i as u64,
+                kind: crate::notify::NoticeKind::NewDevice,
+                title: format!("New device on the hotspot {long}"),
+                body: format!("{long} (192.168.2.254) joined for the first time."),
+            })
+            .collect();
+        let mut settings = crate::settings::Settings::default();
+        settings.local_names = (0..crate::settings::MAX_NAMES)
+            .map(|i| crate::settings::LocalName { name: "a".repeat(63), ip: std::net::Ipv4Addr::new(192, 168, 2, i as u8) })
+            .collect();
+        let s = Status { devices, notices, settings: Some(settings), ..Status::default() };
+        let n = encode(&Response::Status(s)).expect("encodes").len();
+        assert!(n < MAX_FRAME, "worst-case status is {n} bytes, frame limit {MAX_FRAME}");
+    }
+
     #[test]
     fn other_accounts_see_only_whether_the_router_runs() {
         let full = Status {
