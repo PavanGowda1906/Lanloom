@@ -16,6 +16,12 @@ pub struct FakeKnobs {
     pub fail_open_phone_link: bool,
     /// Internet Sharing off: no bridge100 → attach_wired fails.
     pub no_bridge: bool,
+    /// With `no_bridge`: Internet Sharing is switched on but not running (stalled), not switched off.
+    pub sharing_stalled: bool,
+    /// A StartSharing repair brings the bridge back (clears `no_bridge` / `sharing_stalled`).
+    pub sharing_starts_on_kick: bool,
+    /// Internet Sharing shares from some other service than TetherSource (ensure_carrier re-points it).
+    pub sharing_not_primary: bool,
     /// ensure_carrier "succeeds" but TetherSource stays disabled (a fix that does not stick).
     pub carrier_stuck_disabled: bool,
     /// Devices on the LAN bridge.
@@ -255,8 +261,9 @@ impl PlatformBackend for FakeBackend {
         let s = self.lock();
         let up = !s.knobs.no_bridge;
         let mut faults = s.knobs.lan_faults.clone();
-        if !up && !faults.contains(&LanFault::SharingOff) {
-            faults.push(LanFault::SharingOff);
+        let down = if s.knobs.sharing_stalled { LanFault::SharingStalled { uses_wifi: true } } else { LanFault::SharingOff };
+        if !up && !faults.contains(&down) {
+            faults.push(down);
         }
         Ok(LanStatus {
             bridge_present: up,
@@ -265,7 +272,13 @@ impl PlatformBackend for FakeBackend {
             ap_active: up,
             absent_members: Vec::new(),
             clients: s.knobs.clients.clone(),
-            upstream_carrier: if s.carrier_enabled { CarrierHealth::Ok } else { CarrierHealth::Disabled },
+            upstream_carrier: if !s.carrier_enabled {
+                CarrierHealth::Disabled
+            } else if s.knobs.sharing_not_primary {
+                CarrierHealth::NotPrimaryForSharing
+            } else {
+                CarrierHealth::Ok
+            },
             faults,
         })
     }
@@ -276,6 +289,10 @@ impl PlatformBackend for FakeBackend {
         if let RepairAction::ReAddMember(m) = &action {
             s.knobs.lan_faults.retain(|f| f != &LanFault::MemberMissing(m.clone()));
         }
+        if action == RepairAction::StartSharing && s.knobs.sharing_starts_on_kick {
+            s.knobs.no_bridge = false;
+            s.knobs.sharing_stalled = false;
+        }
         Ok(())
     }
 
@@ -283,6 +300,7 @@ impl PlatformBackend for FakeBackend {
         self.rec(format!("ensure_carrier({})", spec.service_name));
         let mut s = self.lock();
         s.carrier_enabled = !s.knobs.carrier_stuck_disabled;
+        s.knobs.sharing_not_primary = false;
         let outcome = if s.knobs.carrier_recreated { CarrierOutcome::Recreated } else { CarrierOutcome::Enabled };
         Ok(CarrierToken { service_id: "FAKE-UUID".into(), outcome })
     }
@@ -358,7 +376,8 @@ impl PlatformBackend for FakeBackend {
     }
 
     fn internet_sharing_on(&self) -> Option<bool> {
-        Some(!self.lock().knobs.no_bridge)
+        let k = &self.lock().knobs;
+        Some(!k.no_bridge || k.sharing_stalled)
     }
 
     fn wifi_uplink(&self) -> Option<platform::WifiUplink> {
@@ -426,6 +445,11 @@ impl PlatformBackend for FakeBackend {
         self.rec("disable_lid_mode");
         self.lock().lid_mode = false;
         Ok(())
+    }
+
+    async fn sleep_if_lid_closed(&self) -> Result<bool> {
+        self.rec("sleep_if_lid_closed");
+        Ok(false)
     }
 
     async fn recover_from_crash(&self, resume: bool) -> Result<RecoveryReport> {

@@ -38,6 +38,25 @@ pub fn evaluate(requested: bool, active: bool, p: PowerFacts, cutoff_percent: u8
     }
 }
 
+/// Should the Mac be kept awake (no idle sleep; with automatic lid mode, not even with the lid closed)?
+///
+/// Only while it shares something (`sharing`: routing on and Internet Sharing up or coming up), never on critical
+/// thermal state, and:
+/// * on power: always (the power adapter carries it);
+/// * on battery: above the cutoff, and while a device used the hotspot within `idle` (`None` = no limit). `quiet`
+///   is how long no device has been on it (counted from the last device, or from when sharing / the battery /
+///   the lid-open started, whichever is latest), so a Mac nobody uses goes to sleep on its own.
+pub fn keep_awake(sharing: bool, p: PowerFacts, cutoff_percent: u8, idle: Option<std::time::Duration>, quiet: std::time::Duration) -> bool {
+    if !sharing || p.thermal_critical {
+        return false;
+    }
+    if p.on_ac {
+        return true;
+    }
+    let above_cutoff = p.battery_percent.is_none_or(|b| b > cutoff_percent);
+    above_cutoff && idle.is_none_or(|t| quiet < t)
+}
+
 /// Written before `disablesleep` is set; its presence at broker start means "revert" (crash safety, §5.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LidJournal {
@@ -51,6 +70,20 @@ mod tests {
 
     fn p(b: u8, ac: bool) -> PowerFacts {
         PowerFacts { battery_percent: Some(b), on_ac: ac, thermal_critical: false }
+    }
+
+    #[test]
+    fn keep_awake_policy() {
+        use std::time::Duration as D;
+        let m30 = Some(D::from_secs(30 * 60));
+        assert!(!keep_awake(false, p(90, true), 20, m30, D::ZERO), "not sharing: never");
+        assert!(keep_awake(true, p(90, true), 20, m30, D::from_secs(99 * 3600)), "on power: no timeout");
+        assert!(keep_awake(true, p(90, false), 20, m30, D::from_secs(29 * 60)), "battery, used recently");
+        assert!(!keep_awake(true, p(90, false), 20, m30, D::from_secs(30 * 60)), "battery, nobody for 30 min");
+        assert!(keep_awake(true, p(90, false), 20, None, D::from_secs(99 * 3600)), "timeout 'never'");
+        assert!(!keep_awake(true, p(20, false), 20, None, D::ZERO), "at the cutoff");
+        let hot = PowerFacts { thermal_critical: true, ..p(90, true) };
+        assert!(!keep_awake(true, hot, 20, None, D::ZERO), "too hot");
     }
 
     #[test]

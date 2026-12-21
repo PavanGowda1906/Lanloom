@@ -17,6 +17,13 @@ pub struct Desired {
     pub pause_airdrop: bool,
     /// Where the internet comes from (phone, the Mac's Wi-Fi, or automatic).
     pub source: crate::config::UplinkSource,
+    /// Keep this Mac online through the phone while routing (sharing) is off: phone link and uplink stay, only the
+    /// LAN side is undone. False only for a full teardown (broker shutdown, uninstall, setting off).
+    pub mac_online: bool,
+    /// The phone-link engine runs in the data-plane process (it must run even without DNS).
+    pub engine_in_dataplane: bool,
+    /// Hold the Mac awake (no idle sleep) while routing: see `lid::keep_awake`.
+    pub keep_awake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +104,9 @@ pub struct FirewallKey {
     /// A different bridge or subnet (Sharing restarted elsewhere) rebuilds the rules.
     pub lan_ifname: String,
     pub lan_cidrs: Vec<(Ipv4Addr, u8)>,
+    /// Routing off, the Mac online through the phone: only the phone-side guard (nothing on the phone's side may
+    /// open a connection to the Mac), no NAT and no LAN rules.
+    pub guard_only: bool,
 }
 
 /// What we have actually done (the supervisor updates it after each successful action).
@@ -154,92 +164,15 @@ fn network(a: Ipv4Addr, p: u8) -> Ipv4Addr {
     crate::config::network(a, p)
 }
 
-pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
-    let mut actions = Vec::new();
-    let mut faults = Vec::new();
-
-    if !a.recovered {
-        return Plan { actions: vec![Action::RecoverFromCrash], faults, state: RouterState::Starting };
-    }
-
-    // ---- lid mode is independent of routing (it reverts on quit through `run == false` below)
-    let lid_requested = d.run && d.lid_mode;
-    match lid::evaluate(lid_requested, a.lid_mode, o.power, lid_cutoff) {
-        LidDecision::Enable => actions.push(Action::EnableLid),
-        LidDecision::Disable => actions.push(Action::DisableLid),
-        LidDecision::Revert(f) => {
-            if a.lid_mode {
-                actions.push(Action::DisableLid);
-            }
-            faults.push(f);
-        }
-        LidDecision::Keep => {}
-    }
-
-    // ---- AirDrop radio: paused only while routing runs and the hotspot's access point is on; given back otherwise
-    // (stop included). Found up again while paused (airportd brought it back): pause again.
-    let want_pause = d.run && d.pause_airdrop && o.ap_active && o.airdrop_up.is_some();
-    if want_pause {
-        if !a.airdrop_paused || o.airdrop_up == Some(true) {
-            actions.push(Action::PauseAirDrop);
-        }
-    } else if a.airdrop_paused {
-        actions.push(Action::ResumeAirDrop);
-    }
-
-    if !d.run {
-        // Stop: reverse order, every step idempotent (§4.4).
-        if a.dns || a.dataplane {
-            actions.push(Action::StopDns);
-        }
-        if a.uplink.is_some() {
-            actions.push(Action::RemoveUplink);
-        }
-        if a.firewall.is_some() {
-            actions.push(Action::ClearFirewall);
-        }
-        if a.phone_link {
-            actions.push(Action::ClosePhoneLink);
-        }
-        if a.forwarding {
-            actions.push(Action::SetForwarding(false));
-        }
-        if a.awake {
-            actions.push(Action::ReleaseAwake);
-        }
-        if a.wired {
-            actions.push(Action::RestoreWired);
-        }
-        if a.carrier {
-            actions.push(Action::DisableCarrier);
-        }
-        // Lid mode and the AirDrop radio are not routing: undoing them alone does not make the state "stopping".
-        let busy = actions.iter().any(|x| !matches!(x, Action::DisableLid | Action::ResumeAirDrop));
-        let state = if busy { RouterState::Stopping } else { RouterState::Off };
-        return Plan { actions, faults, state };
-    }
-
-    // ---- Start / converge (§4.4 Start order)
-    if !a.carrier {
-        actions.push(Action::EnsureCarrier);
-    }
-    if !a.wired {
-        actions.push(Action::AttachWired);
-    }
-    if !a.forwarding || o.forwarding_reset {
-        actions.push(Action::SetForwarding(true));
-    }
-    if !a.phone_link {
-        actions.push(Action::OpenPhoneLink);
-    }
-    if !a.dns {
-        actions.push(Action::StartDns);
-    }
-    if !a.awake {
-        actions.push(Action::HoldAwake);
-    }
-
-    // ---- phone link → uplink + NAT
+/// The phone link → the Mac's uplink (shared by routing and "Mac online only"): which source carries the internet,
+/// the phone faults, and the uplink install/remove actions. Returns (phone uplink, holding, use Wi-Fi, Wi-Fi).
+fn plan_uplink<'a>(
+    d: &Desired,
+    o: &'a Observed,
+    a: &Applied,
+    actions: &mut Vec<Action>,
+    faults: &mut Vec<Fault>,
+) -> (Option<UplinkKey>, bool, bool, Option<&'a platform::WifiUplink>) {
     let up = match &o.phone {
         PhoneLinkState::Up { ifname, addr, prefix, gateway, dns, .. } => Some(UplinkKey {
             ifname: ifname.clone(),
@@ -298,6 +231,140 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
             actions.push(Action::InstallUplink(k));
         }
     }
+    (up, holding, use_wifi, wifi)
+}
+
+pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
+    let mut actions = Vec::new();
+    let mut faults = Vec::new();
+
+    if !a.recovered {
+        return Plan { actions: vec![Action::RecoverFromCrash], faults, state: RouterState::Starting };
+    }
+
+    // ---- lid mode is independent of routing (it reverts on quit through `run == false` below)
+    let lid_requested = d.run && d.lid_mode;
+    match lid::evaluate(lid_requested, a.lid_mode, o.power, lid_cutoff) {
+        LidDecision::Enable => actions.push(Action::EnableLid),
+        LidDecision::Disable => actions.push(Action::DisableLid),
+        LidDecision::Revert(f) => {
+            if a.lid_mode {
+                actions.push(Action::DisableLid);
+            }
+            faults.push(f);
+        }
+        LidDecision::Keep => {}
+    }
+
+    // ---- AirDrop radio: paused only while routing runs and the hotspot's access point is on; given back otherwise
+    // (stop included). Found up again while paused (airportd brought it back): pause again.
+    let want_pause = d.run && d.pause_airdrop && o.ap_active && o.airdrop_up.is_some();
+    if want_pause {
+        if !a.airdrop_paused || o.airdrop_up == Some(true) {
+            actions.push(Action::PauseAirDrop);
+        }
+    } else if a.airdrop_paused {
+        actions.push(Action::ResumeAirDrop);
+    }
+
+    if !d.run {
+        // Stop: reverse order, every step idempotent (§4.4). With `mac_online` only the LAN side goes: the phone
+        // link, the engine and the Mac's own uplink stay (the Mac keeps its internet with Routing off).
+        let keep = d.mac_online;
+        if a.dns || (a.dataplane && !keep) {
+            actions.push(Action::StopDns); // with `keep`: DNS only, the engine-only data plane stays
+        }
+        if a.uplink.is_some() && !keep {
+            actions.push(Action::RemoveUplink);
+        }
+        if a.firewall.is_some() && !keep {
+            actions.push(Action::ClearFirewall);
+        }
+        if a.phone_link && !keep {
+            actions.push(Action::ClosePhoneLink);
+        }
+        if a.forwarding {
+            actions.push(Action::SetForwarding(false));
+        }
+        if a.awake {
+            actions.push(Action::ReleaseAwake);
+        }
+        if a.wired {
+            actions.push(Action::RestoreWired);
+        }
+        if a.carrier {
+            actions.push(Action::DisableCarrier);
+        }
+        // Lid mode and the AirDrop radio are not routing: undoing them alone does not make the state "stopping".
+        let busy = actions.iter().any(|x| !matches!(x, Action::DisableLid | Action::ResumeAirDrop));
+        if keep {
+            // ---- this Mac online through the phone (no sharing)
+            if !a.phone_link {
+                actions.push(Action::OpenPhoneLink);
+            }
+            if d.engine_in_dataplane && !a.dataplane && !a.dns && a.phone_link {
+                actions.push(Action::StartDns); // engine only: no DNS while not sharing
+            }
+            let (up, holding, use_wifi, _) = plan_uplink(d, o, a, &mut actions, &mut faults);
+            // The phone link stays the Mac's uplink: keep its guard (no connections in from the phone's side),
+            // without NAT or LAN rules. Kept through a blink like the uplink.
+            let want_fw = if use_wifi {
+                None
+            } else if holding {
+                a.firewall.clone().filter(|f| f.guard_only)
+            } else {
+                up.as_ref().map(|u| FirewallKey {
+                    ext_ifname: u.ifname.clone(),
+                    phone_net: None,
+                    loop_guard: vec![],
+                    blocked: vec![],
+                    mac_shield: None,
+                    lan_ifname: String::new(),
+                    lan_cidrs: vec![],
+                    guard_only: true,
+                })
+            };
+            match (&want_fw, &a.firewall) {
+                (Some(w), cur) if cur.as_ref() != Some(w) || !o.firewall_intact => actions.push(Action::ApplyFirewall(w.clone())),
+                (None, Some(_)) => actions.push(Action::ClearFirewall),
+                _ => {}
+            }
+            // Only what the user can act on: the phone not being there is normal with Routing off.
+            faults.retain(|f| matches!(f, Fault::PhoneInUse(_) | Fault::PhoneTetheringOff | Fault::BackendError(_)));
+            for e in &o.action_errors {
+                if !faults.iter().any(|f| matches!(f, Fault::BackendError(x) if x == e)) {
+                    faults.push(Fault::BackendError(e.clone()));
+                }
+            }
+        }
+        let state = if busy { RouterState::Stopping } else { RouterState::Off };
+        return Plan { actions, faults, state };
+    }
+
+    // ---- Start / converge (§4.4 Start order)
+    if !a.carrier {
+        actions.push(Action::EnsureCarrier);
+    }
+    if !a.wired {
+        actions.push(Action::AttachWired);
+    }
+    if !a.forwarding || o.forwarding_reset {
+        actions.push(Action::SetForwarding(true));
+    }
+    if !a.phone_link {
+        actions.push(Action::OpenPhoneLink);
+    }
+    if !a.dns {
+        actions.push(Action::StartDns);
+    }
+    if d.keep_awake && !a.awake {
+        actions.push(Action::HoldAwake);
+    } else if !d.keep_awake && a.awake {
+        actions.push(Action::ReleaseAwake); // nobody uses the hotspot on battery: the Mac may sleep
+    }
+
+    // ---- phone link → uplink + NAT
+    let (up, holding, use_wifi, wifi) = plan_uplink(d, o, a, &mut actions, &mut faults);
 
     // ---- firewall (NAT follows the link; kept through blinks and absence)
     let want_fw = if use_wifi {
@@ -309,6 +376,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
             mac_shield: o.mac_shield.clone(),
             lan_ifname: o.lan_ifname.clone(),
             lan_cidrs: o.lan_cidrs.clone(),
+            guard_only: false,
         })
     } else {
         up.as_ref().map(|u| FirewallKey {
@@ -319,6 +387,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
         mac_shield: o.mac_shield.clone(),
         lan_ifname: o.lan_ifname.clone(),
         lan_cidrs: o.lan_cidrs.clone(),
+            guard_only: false,
         })
     };
     if o.firewall_hooks_missing {
@@ -347,10 +416,15 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
                 faults.push(Fault::CarrierMissing);
                 actions.push(Action::EnsureCarrier);
             }
-            Some(CarrierHealth::NotPrimaryForSharing) => faults.push(Fault::CarrierMissing),
+            Some(CarrierHealth::NotPrimaryForSharing) => {
+                // Internet Sharing shares from some other service (picked in System Settings, a phone's own
+                // interface macOS created, or a TetherSource recreated under a new id): point it back at ours.
+                faults.push(Fault::SharingNeedsReselect);
+                actions.push(Action::EnsureCarrier);
+            }
             _ => {}
         }
-        if o.sharing_needs_reselect {
+        if o.sharing_needs_reselect && !faults.contains(&Fault::SharingNeedsReselect) {
             faults.push(Fault::SharingNeedsReselect);
         }
         for f in &o.lan_faults {
@@ -364,6 +438,17 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
                     actions.push(Action::RepairLan(RepairAction::RestoreAlias));
                 }
                 LanFault::SharingOff => faults.push(Fault::SharingOff),
+                LanFault::SharingStalled { uses_wifi } => {
+                    if *uses_wifi && (use_wifi || d.source == crate::config::UplinkSource::Wifi) {
+                        // The hotspot would take the Wi-Fi the Mac's own internet comes over: leave it down.
+                        faults.push(Fault::SharingPausedForWifi);
+                    } else {
+                        // Switched on but not running: restart it (the supervisor spaces the attempts).
+                        faults.push(Fault::SharingStarting);
+                        actions.push(Action::RepairLan(RepairAction::StartSharing));
+                    }
+                }
+                LanFault::SharingNoPorts => faults.push(Fault::SharingNoPorts),
                 LanFault::DnsPortBusy(pid) => faults.push(Fault::DnsPortBusy(*pid)),
             }
         }
@@ -379,7 +464,10 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
 
     // With Internet Sharing off there is no bridge100 and no 192.168.2.1: the wired-attach and DNS-bind failures are
     // consequences, not separate problems. Show the one actionable fault.
-    if faults.contains(&Fault::SharingOff) {
+    let lan_down = |f: &Fault| {
+        matches!(f, Fault::SharingOff | Fault::SharingStarting | Fault::SharingNoPorts | Fault::SharingPausedForWifi)
+    };
+    if faults.iter().any(lan_down) {
         faults.retain(|f| {
             !matches!(f, Fault::BackendError(e)
                 if e.starts_with("attach wired:") || e.starts_with("start dns:") || e.starts_with("dns: bind"))
@@ -388,7 +476,7 @@ pub fn plan(d: &Desired, o: &Observed, a: &Applied, lid_cutoff: u8) -> Plan {
     let blocking = faults.iter().any(|f| !f.is_informational());
     // Steps that cannot succeed by choice are not "starting": the LAN ones while Internet Sharing is off, the
     // phone link while Wi-Fi carries the internet.
-    let sharing_off = faults.contains(&Fault::SharingOff);
+    let sharing_off = faults.iter().any(lan_down);
     let starting = actions.iter().any(|x| match x {
         Action::EnsureCarrier => true,
         Action::AttachWired | Action::StartDns => !sharing_off,
@@ -435,7 +523,7 @@ mod tests {
 
     #[test]
     fn recovery_comes_first() {
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &Observed::default(), &Applied::default(), 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &Observed::default(), &Applied::default(), 20);
         assert_eq!(p.actions, vec![Action::RecoverFromCrash]);
     }
 
@@ -443,7 +531,7 @@ mod tests {
     fn start_order_then_uplink_and_nat() {
         let a = Applied { recovered: true, ..Default::default() };
         let o = Observed { phone: up([10, 136, 188, 1]), ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &a, 20);
         let kinds: Vec<_> = p.actions.iter().map(std::mem::discriminant).collect();
         let order = [
             Action::EnsureCarrier,
@@ -465,7 +553,7 @@ mod tests {
     #[test]
     fn running_when_converged() {
         let o = Observed { phone: up([10, 136, 188, 1]), ..Default::default() };
-        let first = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &started(), 20);
+        let first = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &started(), 20);
         let mut a = started();
         for x in first.actions {
             match x {
@@ -474,7 +562,7 @@ mod tests {
                 _ => {}
             }
         }
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &a, 20);
         assert!(p.actions.is_empty(), "{:?}", p.actions);
         assert_eq!(p.state, RouterState::Running);
     }
@@ -484,7 +572,7 @@ mod tests {
         let o_up = Observed { phone: up([10, 136, 188, 1]), ..Default::default() };
         let mut a = started();
         if let PhoneLinkState::Up { .. } = o_up.phone {
-            for x in plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o_up, &a.clone(), 20).actions {
+            for x in plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o_up, &a.clone(), 20).actions {
                 if let Action::InstallUplink(k) = x {
                     a.uplink = Some(k);
                 }
@@ -492,12 +580,12 @@ mod tests {
         }
         let holding =
             Observed { phone: PhoneLinkState::Holding { ifname: "feth0".into(), since_unix_ms: 1 }, ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &holding, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &holding, &a, 20);
         assert!(!p.actions.contains(&Action::RemoveUplink));
         assert_eq!(p.faults, vec![Fault::PhoneLinkHolding]);
         assert_eq!(p.state, RouterState::Running, "holding is informational");
         let gone = Observed { phone: PhoneLinkState::TetheringOff, ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &gone, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &gone, &a, 20);
         assert!(p.actions.contains(&Action::RemoveUplink));
         assert_eq!(p.state, RouterState::Degraded(vec![Fault::PhoneTetheringOff]));
     }
@@ -523,7 +611,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &a, 20);
         assert_eq!(p.actions[0], Action::RemoveUplink);
         assert!(matches!(&p.actions[1], Action::InstallUplink(k) if k.gateway == Ipv4Addr::new(10, 47, 3, 1)));
         assert!(matches!(&p.actions[2], Action::ApplyFirewall(f) if f.phone_net.is_some_and(|n| n.0 == Ipv4Addr::new(10, 47, 3, 0))));
@@ -540,7 +628,7 @@ mod tests {
             phone_dns: vec![],
         });
         let o = Observed { phone: up([10, 136, 188, 1]), vpn_active: true, ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &a, 20);
         assert!(p.actions.contains(&Action::RemoveUplink));
         assert!(!p.actions.iter().any(|x| matches!(x, Action::InstallUplink(_))));
         assert_eq!(p.faults, vec![Fault::VpnActive]);
@@ -571,7 +659,7 @@ mod tests {
     #[test]
     fn hooks_missing_blocks_firewall_but_not_uplink() {
         let o = Observed { phone: up([10, 136, 188, 1]), firewall_hooks_missing: true, ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &started(), 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &started(), 20);
         assert!(p.actions.iter().any(|x| matches!(x, Action::InstallUplink(_))), "Mac still gets online");
         assert!(!p.actions.iter().any(|x| matches!(x, Action::ApplyFirewall(_))));
         assert!(p.faults.contains(&Fault::FirewallHooksMissing));
@@ -588,6 +676,7 @@ mod tests {
             mac_shield: Some(vec![]),
             lan_ifname: String::new(),
             lan_cidrs: vec![],
+            guard_only: false,
         };
         a.firewall = Some(fw.clone());
         a.uplink = Some(UplinkKey {
@@ -598,7 +687,7 @@ mod tests {
             phone_dns: vec![Ipv4Addr::new(10, 136, 188, 61)],
         });
         let o = Observed { phone: up([10, 136, 188, 1]), firewall_intact: false, ..Default::default() };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &a, 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &a, 20);
         assert_eq!(p.actions, vec![Action::ApplyFirewall(fw)]);
         assert!(p.faults.contains(&Fault::FirewallTampered));
     }
@@ -610,9 +699,130 @@ mod tests {
             lan_faults: vec![LanFault::MemberMissing("en11".into()), LanFault::SharingOff],
             ..Default::default()
         };
-        let p = plan(&Desired { run: true, lid_mode: false, ..Default::default() }, &o, &started(), 20);
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &started(), 20);
         assert!(p.actions.contains(&Action::RepairLan(RepairAction::ReAddMember("en11".into()))));
         assert!(p.faults.contains(&Fault::SharingOff));
+    }
+
+    #[test]
+    fn stalled_sharing_is_restarted_and_off_is_left_alone() {
+        let d = Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() };
+        let stalled = Observed {
+            phone: up([10, 136, 188, 1]),
+            lan_faults: vec![LanFault::SharingStalled { uses_wifi: true }],
+            wifi: Some(platform::WifiUplink { ifname: "en0".into(), addr: Ipv4Addr::new(192, 168, 1, 5), prefix: 24 }),
+            ..Default::default()
+        };
+        let p = plan(&d, &stalled, &started(), 20);
+        assert!(p.actions.contains(&Action::RepairLan(RepairAction::StartSharing)), "{:?}", p.actions);
+        assert!(p.faults.contains(&Fault::SharingStarting));
+        assert!(!matches!(p.state, RouterState::Degraded(_)), "{:?}", p.state);
+
+        // the phone is gone and the Mac's internet now comes over its Wi-Fi: a Wi-Fi hotspot would cut it
+        let wifi_src = Observed { phone: PhoneLinkState::Absent, ..stalled.clone() };
+        let auto = Desired { source: crate::config::UplinkSource::Auto, ..d.clone() };
+        let p = plan(&auto, &wifi_src, &started(), 20);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::RepairLan(RepairAction::StartSharing))), "{:?}", p.actions);
+        assert!(p.faults.contains(&Fault::SharingPausedForWifi), "said so, not 'starting' forever: {:?}", p.faults);
+        // ... but a wired-only share is restarted all the same
+        let wired = Observed { lan_faults: vec![LanFault::SharingStalled { uses_wifi: false }], ..wifi_src.clone() };
+        let p = plan(&auto, &wired, &started(), 20);
+        assert!(p.actions.contains(&Action::RepairLan(RepairAction::StartSharing)), "{:?}", p.actions);
+
+        // switched off by the user: a choice, never restarted
+        let off = Observed { phone: up([10, 136, 188, 1]), lan_faults: vec![LanFault::SharingOff], ..Default::default() };
+        let p = plan(&d, &off, &started(), 20);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::RepairLan(RepairAction::StartSharing))));
+
+        // on, but its only port is unplugged: nothing to restart
+        let none = Observed { phone: up([10, 136, 188, 1]), lan_faults: vec![LanFault::SharingNoPorts], ..Default::default() };
+        let p = plan(&d, &none, &started(), 20);
+        assert!(!p.actions.iter().any(|a| matches!(a, Action::RepairLan(RepairAction::StartSharing))));
+        assert!(p.faults.contains(&Fault::SharingNoPorts));
+    }
+
+    #[test]
+    fn wrong_sharing_upstream_is_repointed() {
+        let o = Observed {
+            phone: up([10, 136, 188, 1]),
+            carrier: Some(CarrierHealth::NotPrimaryForSharing),
+            ..Default::default()
+        };
+        let p = plan(&Desired { run: true, lid_mode: false, keep_awake: true, ..Default::default() }, &o, &started(), 20);
+        assert!(p.actions.contains(&Action::EnsureCarrier), "{:?}", p.actions);
+        assert!(p.faults.contains(&Fault::SharingNeedsReselect));
+        assert!(!p.faults.contains(&Fault::CarrierMissing));
+    }
+
+    #[test]
+    fn routing_off_keeps_the_mac_online_through_the_phone() {
+        let mut a = started();
+        a.uplink = Some(UplinkKey {
+            ifname: "feth0".into(),
+            addr: Ipv4Addr::new(10, 136, 188, 1),
+            prefix: 24,
+            gateway: Ipv4Addr::new(10, 136, 188, 61),
+            phone_dns: vec![Ipv4Addr::new(10, 136, 188, 61)],
+        });
+        a.firewall = Some(FirewallKey {
+            ext_ifname: "feth0".into(),
+            phone_net: None,
+            loop_guard: vec![],
+            blocked: vec![],
+            mac_shield: None,
+            lan_ifname: String::new(),
+            lan_cidrs: vec![],
+            guard_only: false,
+        });
+        a.dataplane = true;
+        let o = Observed { phone: up([10, 136, 188, 1]), ..Default::default() };
+        let d = Desired { run: false, mac_online: true, engine_in_dataplane: true, ..Default::default() };
+        let p = plan(&d, &o, &a, 20);
+        // the sharing side goes …
+        for x in [Action::StopDns, Action::SetForwarding(false), Action::ReleaseAwake, Action::DisableCarrier] {
+            assert!(p.actions.contains(&x), "{x:?} missing: {:?}", p.actions);
+        }
+        // the NAT/LAN rules give way to the phone-side guard alone (never no firewall on the phone link)
+        assert!(!p.actions.contains(&Action::ClearFirewall), "{:?}", p.actions);
+        let guard = p.actions.iter().find_map(|x| match x {
+            Action::ApplyFirewall(k) => Some(k.clone()),
+            _ => None,
+        });
+        assert!(guard.as_ref().is_some_and(|k| k.guard_only && k.ext_ifname == "feth0" && k.lan_cidrs.is_empty()), "{guard:?}");
+        // … the phone link and the Mac's own uplink stay
+        assert!(!p.actions.contains(&Action::RemoveUplink) && !p.actions.contains(&Action::ClosePhoneLink), "{:?}", p.actions);
+        assert_eq!(p.state, RouterState::Stopping);
+        // converged: nothing left to do, the uplink kept, the engine-only data plane kept
+        let mut done = a.clone();
+        (done.dns, done.firewall, done.forwarding, done.awake, done.carrier, done.wired) = (false, guard, false, false, false, false);
+        let p = plan(&d, &o, &done, 20);
+        assert!(p.actions.is_empty(), "{:?}", p.actions);
+        assert_eq!(p.state, RouterState::Off);
+        // not plugged in at start: the link is opened, then the engine-only data plane started
+        let fresh = Applied { recovered: true, ..Default::default() };
+        let p = plan(&d, &Observed { phone: PhoneLinkState::Absent, ..Default::default() }, &fresh, 20);
+        assert_eq!(p.actions, vec![Action::OpenPhoneLink], "{:?}", p.actions);
+        assert!(p.faults.is_empty(), "a missing phone is no fault with Routing off: {:?}", p.faults);
+        // without the setting (or at shutdown): everything goes
+        let all = Desired { mac_online: false, ..d };
+        let p = plan(&all, &o, &a, 20);
+        assert!(p.actions.contains(&Action::RemoveUplink) && p.actions.contains(&Action::ClosePhoneLink));
+        assert!(p.actions.contains(&Action::ClearFirewall));
+        // the phone gone with Routing off: no uplink, so no guard either
+        let p = plan(&d, &Observed { phone: PhoneLinkState::Absent, ..Default::default() }, &done, 20);
+        assert!(p.actions.contains(&Action::ClearFirewall) && p.actions.contains(&Action::RemoveUplink), "{:?}", p.actions);
+    }
+
+    #[test]
+    fn the_awake_hold_follows_the_policy() {
+        let o = Observed { phone: up([10, 136, 188, 1]), ..Default::default() };
+        let d = Desired { run: true, keep_awake: false, ..Default::default() };
+        assert!(!plan(&d, &o, &Applied { recovered: true, ..Default::default() }, 20).actions.contains(&Action::HoldAwake));
+        let mut a = started();
+        a.awake = true;
+        assert!(plan(&d, &o, &a, 20).actions.contains(&Action::ReleaseAwake), "idle on battery: let the Mac sleep");
+        let keep = Desired { keep_awake: true, ..d };
+        assert!(!plan(&keep, &o, &a, 20).actions.contains(&Action::ReleaseAwake));
     }
 
     #[test]
@@ -634,6 +844,7 @@ mod tests {
             mac_shield: Some(vec![]),
             lan_ifname: String::new(),
             lan_cidrs: vec![],
+            guard_only: false,
         });
         let p = plan(&Desired { run: false, lid_mode: true, ..Default::default() }, &Observed::default(), &a, 20);
         assert_eq!(
@@ -748,6 +959,7 @@ mod tests {
                 mac_shield: Some(vec![]),
                 lan_ifname: String::new(),
                 lan_cidrs: vec![],
+                guard_only: false,
             }),
             ..started()
         };

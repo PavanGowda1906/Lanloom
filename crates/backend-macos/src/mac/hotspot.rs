@@ -78,6 +78,25 @@ impl Prefs {
         if p.is_null() { Err(format!("open {id}: SCError {}", sc_error())) } else { Ok(Self { p, locked: false }) }
     }
 
+    /// The network preferences (`preferences.plist`: services, sets).
+    fn open_network() -> Result<Self, String> {
+        let name = CFString::new("lanloom");
+        // SAFETY: a null prefsID selects the default network preferences; owned, released in Drop.
+        let p = unsafe { SCPreferencesCreate(std::ptr::null(), name.as_concrete_TypeRef(), std::ptr::null()) };
+        if p.is_null() { Err(format!("open network preferences: SCError {}", sc_error())) } else { Ok(Self { p, locked: false }) }
+    }
+
+    fn get_str(&self, key: &str) -> Option<String> {
+        let k = CFString::new(key);
+        // SAFETY: get rule; checked as a string via its type id.
+        let v = unsafe { SCPreferencesGetValue(self.p, k.as_concrete_TypeRef()) };
+        if v.is_null() {
+            return None;
+        }
+        // SAFETY: as above.
+        unsafe { CFType::wrap_under_get_rule(v) }.downcast::<CFString>().map(|s| s.to_string())
+    }
+
     fn lock(&mut self) -> Result<(), String> {
         // SAFETY: valid prefs session.
         if unsafe { SCPreferencesLock(self.p, 1) } == 0 {
@@ -150,6 +169,21 @@ pub fn last_sc_error() -> i32 {
 fn sc_error() -> i32 {
     // SAFETY: thread-local last error, no preconditions.
     unsafe { SCError() }
+}
+
+/// A nested dictionary value, re-wrapped with CFString keys / CFType values.
+fn dict_dict(d: &CFDictionary<CFString, CFType>, k: &str) -> Option<CFDictionary<CFString, CFType>> {
+    let v = d.find(CFString::new(k))?.downcast::<CFDictionary>()?;
+    // SAFETY: an untyped CFDictionary from the prefs; keys of these plists are strings, values any CFType.
+    Some(unsafe { CFDictionary::wrap_under_get_rule(v.as_concrete_TypeRef()) })
+}
+
+fn dict_keys(d: &CFDictionary<CFString, CFType>) -> Vec<String> {
+    let (keys, _) = d.get_keys_and_values();
+    keys.into_iter()
+        // SAFETY: keys of these dictionaries are CFStrings; checked via the type id.
+        .filter_map(|k| unsafe { CFType::wrap_under_get_rule(k) }.downcast::<CFString>().map(|s| s.to_string()))
+        .collect()
 }
 
 fn dict_str(d: &CFDictionary<CFString, CFType>, k: &str) -> Option<String> {
@@ -238,6 +272,67 @@ pub fn sharing_source_device() -> Option<String> {
             let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(d.as_concrete_TypeRef()) };
             dict_str(&d, "Device")
         })
+}
+
+/// The network service Internet Sharing shares *from* (`NAT.PrimaryService`, a service id).
+pub fn sharing_primary_service() -> Option<String> {
+    Prefs::open(NAT_PREFS).ok().and_then(|p| p.get_dict("NAT")).and_then(|d| dict_str(&d, "PrimaryService"))
+}
+
+/// The id of the network service called `name` on interface `device` (e.g. TetherSource on lo0). The id changes if
+/// the service is ever recreated, so it is looked up each time. With duplicates, the one in the current set wins.
+pub fn service_id(name: &str, device: &str) -> Option<String> {
+    let p = Prefs::open_network().ok()?;
+    let services = p.get_dict("NetworkServices")?;
+    let matching: Vec<String> = dict_keys(&services)
+        .into_iter()
+        .filter(|id| {
+            dict_dict(&services, id).is_some_and(|svc| {
+                dict_str(&svc, "UserDefinedName").as_deref() == Some(name)
+                    && dict_dict(&svc, "Interface").and_then(|i| dict_str(&i, "DeviceName")).as_deref() == Some(device)
+            })
+        })
+        .collect();
+    if matching.len() <= 1 {
+        return matching.into_iter().next();
+    }
+    // "/Sets/<id>" → Sets.<id>.Network.Service.{service ids}
+    let in_set: Vec<String> = p
+        .get_str("CurrentSet")
+        .and_then(|cur| cur.rsplit('/').next().map(str::to_owned))
+        .and_then(|set| p.get_dict("Sets").and_then(|sets| dict_dict(&sets, &set)))
+        .and_then(|set| dict_dict(&set, "Network"))
+        .and_then(|n| dict_dict(&n, "Service"))
+        .map(|s| dict_keys(&s))
+        .unwrap_or_default();
+    matching.iter().find(|id| in_set.contains(id)).or(matching.first()).cloned()
+}
+
+/// Point Internet Sharing's "Share your connection from" at a service (`NAT.PrimaryService` and
+/// `NAT.PrimaryInterface`, written the way System Settings writes them for TetherSource), root. Ok(true) if it
+/// changed anything; a no-op otherwise (the preferences watcher fires on every commit, so never write the same).
+pub fn point_sharing_at(service_id: &str, device: &str, name: &str) -> Result<bool, String> {
+    let mut p = Prefs::open(NAT_PREFS)?;
+    let cur = p.get_dict("NAT");
+    let cur_iface = cur.as_ref().and_then(|d| dict_dict(d, "PrimaryInterface"));
+    let same = cur.as_ref().and_then(|d| dict_str(d, "PrimaryService")).as_deref() == Some(service_id)
+        && cur_iface.as_ref().and_then(|i| dict_str(i, "Device")).as_deref() == Some(device)
+        && cur_iface.as_ref().and_then(|i| dict_str(i, "PrimaryUserReadable")).as_deref() == Some(name);
+    if same {
+        return Ok(false);
+    }
+    p.lock()?;
+    let mut d = p.mutable_copy("NAT");
+    let iface = CFDictionary::from_CFType_pairs(&[
+        (CFString::new("Device"), CFString::new(device).as_CFType()),
+        (CFString::new("Enabled"), CFNumber::from(0i32).as_CFType()),
+        (CFString::new("HardwareKey"), CFString::new("").as_CFType()),
+        (CFString::new("PrimaryUserReadable"), CFString::new(name).as_CFType()),
+    ]);
+    d.set(CFString::new("PrimaryInterface"), iface.as_CFType());
+    d.set(CFString::new("PrimaryService"), CFString::new(service_id).as_CFType());
+    p.set_commit_apply("NAT", &d)?;
+    Ok(true)
 }
 
 /// Switch Internet Sharing on/off the way the Sharing toggle does (root).

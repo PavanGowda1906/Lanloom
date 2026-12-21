@@ -128,7 +128,11 @@ async fn lease_enable_runs_router_and_release_stops_it() {
         r => panic!("{r:?}"),
     };
     assert_eq!(st.state, Some(RouterState::Off));
-    assert!(e.backend.lock().uplinks.is_empty());
+    // sharing is undone, but this Mac keeps its internet through the phone (setting on by default)
+    assert!(!e.backend.lock().carrier_enabled);
+    let fw = e.backend.lock().firewall.clone();
+    assert!(fw.as_ref().is_some_and(|p| p.nat.is_none() && p.uplink_guard.is_some()), "only the phone-side guard: {fw:?}");
+    assert!(st.uplink_installed && e.backend.lock().uplinks.len() == 1, "the Mac stays online: {st:?}");
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
@@ -225,7 +229,8 @@ async fn app_crash_or_silence_never_stops_routing_only_an_explicit_stop_does() {
     assert_eq!(core.handle(2, Request::AcquireLease).await, Response::Ok);
     assert_eq!(core.handle(2, Request::ReleaseLease).await, Response::Ok);
     assert_eq!(core.status().state, Some(RouterState::Off));
-    assert!(!b.lock().carrier_enabled && b.lock().uplinks.is_empty());
+    assert!(!b.lock().carrier_enabled, "sharing stopped");
+    assert_eq!(b.lock().uplinks.len(), 1, "the Mac itself stays online through the phone");
     // a broker restart (reboot) remembers the explicit stop …
     let (events, _) = broadcast::channel(8);
     let mut core2 = Core::new(Arc::new(b.clone()), Dp, cfg, Box::new(PowerFacts::default), events);
@@ -785,4 +790,120 @@ async fn internet_sharing_switch_validates_ports_and_reports_them() {
     core.finish_sharing().await;
     assert_eq!(core.status().sharing_on, Some(false));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Routing (sharing) off keeps this Mac online through the phone by default; with that setting off, or when the
+/// broker shuts down, everything goes, the Mac's own uplink included.
+#[tokio::test]
+async fn routing_off_keeps_the_mac_online_unless_the_setting_is_off_and_shutdown_removes_all() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let mut cfg = Config::default();
+    cfg.ipc.state_dir = dir.to_string_lossy().into();
+    let b = FakeBackend::new();
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    let (events, _) = broadcast::channel(8);
+    let mut core = Core::new(Arc::new(b.clone()), Dp, cfg.clone(), Box::new(PowerFacts::default), events);
+    assert_eq!(core.handle(1, Request::AcquireLease).await, Response::Ok);
+    // Routing off from the start: the phone still carries the Mac
+    assert_eq!(core.handle(1, Request::SetEnabled { enabled: false }).await, Response::Ok);
+    core.tick().await;
+    let st = core.status();
+    assert_eq!(st.state, Some(RouterState::Off));
+    assert!(st.uplink_installed && !b.lock().carrier_enabled, "{st:?}");
+    let fw = b.lock().firewall.clone();
+    assert!(fw.as_ref().is_some_and(|p| p.nat.is_none() && p.uplink_guard.as_deref() == Some("feth0")), "guard only: {fw:?}");
+    assert!(!b.lock().forwarding, "nothing is forwarded for others");
+    // the setting off: the uplink goes too
+    let mut s = router_core::settings::Settings::from_config(&cfg, 0);
+    s.keep_mac_online = false;
+    assert_eq!(core.handle(1, Request::SetSettings { settings: s.clone() }).await, Response::Ok);
+    core.tick().await;
+    assert!(!core.status().uplink_installed && b.lock().uplinks.is_empty());
+    // back on, then a broker shutdown: full teardown
+    s.keep_mac_online = true;
+    assert_eq!(core.handle(1, Request::SetSettings { settings: s }).await, Response::Ok);
+    core.tick().await;
+    assert!(core.status().uplink_installed);
+    core.sup_mut().begin_shutdown();
+    core.sup_mut().step().await;
+    assert!(b.lock().uplinks.is_empty(), "shutdown removes the Mac's uplink too");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On battery the Mac is kept awake (and running with the lid closed) only while the Wi-Fi hotspot is used: quiet for
+/// the timeout → the awake hold and lid mode go, and a closed lid sleeps. A Wi-Fi device resets the clock, a wired
+/// one does not (an always-on server would keep it awake for ever). On power there is no limit. Never a sleep at
+/// broker shutdown.
+#[tokio::test(start_paused = true)]
+async fn battery_idle_releases_the_awake_hold_and_lid_mode_power_never_does() {
+    const WIFI: [u8; 6] = [0x9e, 0xb1, 0x0d, 0x3c, 0x4e, 0xa7];
+    const WIRED: [u8; 6] = [0xfa, 0x3d, 0xc1, 0x1f, 0xb5, 0x85];
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let leases = dir.join("dhcpd_leases");
+    std::fs::write(
+        &leases,
+        "{\n\tname=realme-9\n\tip_address=192.168.2.19\n\thw_address=1,9e:b1:d:3c:4e:a7\n}\n{\n\tname=debian\n\tip_address=192.168.2.250\n\thw_address=1,fa:3d:c1:1f:b5:85\n}\n",
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.ipc.state_dir = dir.join("state").to_string_lossy().into();
+    cfg.ipc.bootpd_leases = leases.to_string_lossy().into();
+    assert_eq!((cfg.power.auto_lid, cfg.power.idle_sleep_minutes), (true, 30), "defaults: automatic, 30 min");
+    let b = FakeBackend::new();
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    let power = Arc::new(std::sync::Mutex::new(PowerFacts { battery_percent: Some(80), on_ac: false, thermal_critical: false }));
+    let pw = Arc::clone(&power);
+    let (events, _) = broadcast::channel(8);
+    let mut core = Core::new(Arc::new(b.clone()), Dp, cfg, Box::new(move || *pw.lock().unwrap()), events);
+    core.handle(1, Request::AcquireLease).await;
+    let wifi = platform::LanClient { mac: WIFI, via: "ap1".into(), idle_secs: 0 };
+    let wired = platform::LanClient { mac: WIRED, via: "en11".into(), idle_secs: 0 };
+    let awake = |b: &FakeBackend| !b.lock().awake.is_empty();
+    let lid = |b: &FakeBackend| b.lock().lid_mode;
+
+    // routing just started on battery: a window for devices to join
+    core.tick().await;
+    assert!(awake(&b) && lid(&b), "kept awake, lid mode armed while sharing starts");
+    // only the wired server for 31 min: it does not count
+    b.lock().knobs.clients = vec![wired.clone()];
+    for _ in 0..31 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        core.tick().await;
+        probe(&mut core, &b, vec![WIRED]).await;
+    }
+    core.tick().await;
+    assert!(!awake(&b) && !lid(&b), "quiet hotspot on battery: the Mac may sleep");
+    assert!(b.calls().iter().any(|c| c == "sleep_if_lid_closed"), "a closed lid is put to sleep");
+
+    // a phone joins the Wi-Fi hotspot: awake again, and kept while it stays
+    b.lock().knobs.clients = vec![wired.clone(), wifi.clone()];
+    probe(&mut core, &b, vec![WIRED, WIFI]).await;
+    core.tick().await;
+    assert!(awake(&b) && lid(&b), "a device on the hotspot keeps it running");
+    for _ in 0..45 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        probe(&mut core, &b, vec![WIRED, WIFI]).await;
+        core.tick().await;
+    }
+    assert!(awake(&b), "still used after 45 min: no timeout while a device is on it");
+
+    // on power: no limit at all, even with nobody on the hotspot
+    power.lock().unwrap().on_ac = true;
+    b.lock().knobs.clients = vec![];
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        probe(&mut core, &b, vec![]).await;
+        core.tick().await;
+    }
+    assert!(awake(&b) && lid(&b), "on power it keeps running as long as sharing is on");
+
+    // a broker shutdown tears lid mode down but never sleeps the Mac (a restart / shutdown is under way)
+    let sleeps = |b: &FakeBackend| b.calls().iter().filter(|c| *c == "sleep_if_lid_closed").count();
+    let before = sleeps(&b);
+    core.sup_mut().begin_shutdown();
+    core.sup_mut().step().await;
+    assert!(!lid(&b) && !awake(&b));
+    assert_eq!(sleeps(&b), before, "no sleep at shutdown");
+    let _ = std::fs::remove_dir_all(&dir);
 }

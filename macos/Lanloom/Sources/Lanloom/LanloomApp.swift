@@ -80,7 +80,13 @@ struct Lines {
     var lan: String {
         guard let s else { return "Hotspot: —" }
         guard let l = s.lan else { return s.enabled ? "Hotspot: starting…" : "Hotspot: off" }
-        if !l.bridge_present { return "Hotspot: Internet Sharing is off" }
+        if !l.bridge_present {
+            let kinds = Set(s.faults.map(\.kind))
+            if kinds.contains("sharing_starting") { return "Hotspot: Internet Sharing is starting…" }
+            if kinds.contains("sharing_no_ports") { return "Hotspot: no port to share to is plugged in" }
+            if kinds.contains("sharing_paused_for_wifi") { return "Hotspot: paused, Wi-Fi is the internet source" }
+            return "Hotspot: Internet Sharing is off"
+        }
         return "Hotspot: \(l.ap_active ? "Wi-Fi on" : "no Wi-Fi AP"), NAT \(s.firewall_applied ? "on" : "off"), DNS \(s.dns_running ? "on" : "off")"
     }
 
@@ -108,22 +114,33 @@ struct MenuContent: View {
     private var headline: String {
         if !model.connected && model.brokerRefusing { return "◐ Lanloom is running but locked to another account" }
         guard model.connected, let s else { return "○ Lanloom isn't running" }
-        if !s.enabled { return "○ Lanloom — routing is off" }
+        if !s.enabled {
+            // Routing off only stops sharing: this Mac may still be online through the phone
+            return s.uplink_installed ? "● Phone internet on this Mac · Routing off" : "○ Lanloom — routing is off"
+        }
         let kinds = Set(s.faults.map(\.kind))
         if kinds.contains("no_wifi_uplink") { return "◐ Share from Wi-Fi: join a Wi-Fi network" }
-        if s.active_source == "wifi" {
-            return kinds.contains("sharing_off") ? "● Wi-Fi internet on this Mac · sharing off" : "● Sharing Wi-Fi internet"
-        }
+        if s.active_source == "wifi" { return "● " + (sharingSuffix(kinds).map { "Wi-Fi internet on this Mac · \($0)" } ?? "Sharing Wi-Fi internet") }
         if kinds.contains("phone_tethering_off") { return "◐ Turn on USB tethering on the phone" }
         if let f = s.faults.first(where: { $0.kind == "phone_in_use" }) {
             return "◐ The phone is in use by \(Fault.holderName(f.detail))"
         }
         if kinds.contains("phone_absent") { return "◐ Waiting for the phone (USB)" }
         if s.phone?.holding == true { return "◐ Phone reconnecting…" }
-        if kinds.contains("sharing_off") { return "● Phone internet on this Mac · sharing off" }
+        if let x = sharingSuffix(kinds) { return "● Phone internet on this Mac · \(x)" }
         if s.state?.state == "degraded" { return "◐ Lanloom needs attention" }
         if s.state?.state == "running" { return "● Sharing phone internet" }
         return "◐ Starting…"
+    }
+
+    /// Why nothing is shared although the Mac is online (nil: sharing runs). Says the same as the sharing submenu.
+    private func sharingSuffix(_ kinds: Set<String>) -> String? {
+        if model.sharingBusy { return (model.sharingPending?.on ?? true) ? "sharing turning on…" : "sharing turning off…" }
+        if kinds.contains("sharing_starting") { return "starting sharing…" }
+        if kinds.contains("sharing_no_ports") { return "sharing: no port plugged in" }
+        if kinds.contains("sharing_paused_for_wifi") { return "hotspot paused (Wi-Fi is the source)" }
+        if kinds.contains("sharing_off") { return "sharing off" }
+        return nil
     }
 
     /// "Vivo V2437 · ↓ 23 ↑ 2 Mbps"
@@ -143,6 +160,7 @@ struct MenuContent: View {
             let n = model.onlineDevices
             parts.append(n == 1 ? "1 device" : "\(n) devices")
             if s.airdrop_paused == true { parts.append("AirDrop paused") }
+            if s.lid_mode { parts.append("runs with lid closed") }
         }
         if let tr = s.traffic, tr.today_mobile_bytes > 0 { parts.append("today \(Fmt.bytes(tr.today_mobile_bytes))") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -150,7 +168,7 @@ struct MenuContent: View {
 
     /// Faults the user can act on, besides what the headline already says.
     private var problems: [Fault] {
-        let shown: Set<String> = ["phone_absent", "phone_tethering_off", "phone_link_holding", "sharing_off"]
+        let shown: Set<String> = ["phone_absent", "phone_tethering_off", "phone_link_holding", "sharing_off", "sharing_starting", "sharing_no_ports", "sharing_paused_for_wifi"]
         return Array((s?.faults ?? []).filter { !shown.contains($0.kind) }.prefix(2))
     }
 
@@ -159,9 +177,6 @@ struct MenuContent: View {
         if let l = phoneLine { Text("   " + l) }
         if let l = hotspotLine { Text("   " + l) }
         ForEach(problems, id: \.self) { f in Text("   ⚠︎ \(f.label)") }
-        if model.needsReselect {
-            Button("   Turn On the Hotspot in Sharing Settings…") { model.openSharingSettings() }
-        }
         if model.hooksMissing {
             Button("   ⚠︎ Fix Firewall (Restore Stock pf Ruleset)…") { model.confirmRestorePf() }
         }
@@ -177,11 +192,14 @@ struct MenuContent: View {
         if model.connected {
             DataMenu(model: model, speed: model.speed)
         }
-        Toggle("Keep Routing with Lid Closed", isOn: Binding(get: { s?.lid_mode ?? false }, set: { model.requestLidMode($0) }))
-            .disabled(!model.connected)
         Divider()
-        Button("Hotspot Settings…") { open("hotspot") }
-            .disabled(!model.connected || s?.hotspot == nil)
+        if model.connected && s?.hotspot == nil {
+            // unreadable: the broker lacks Full Disk Access (new signing certificate, or never granted)
+            Button("Hotspot Settings: Allow Access…") { model.grantFullDiskAccess() }
+        } else {
+            Button("Hotspot Settings…") { open("hotspot") }
+                .disabled(!model.connected)
+        }
         Button("Settings…") { open("settings") }
             .keyboardShortcut(",")
             .disabled(!model.connected)
@@ -208,7 +226,7 @@ struct MenuContent: View {
             Button("Close Menu Icon (routing keeps running)") { model.quitKeepRouting() }
         }
         Divider()
-        Button("Stop Routing & Quit") { model.quit() }
+        Button("Stop Sharing & Quit") { model.quit() }
             .keyboardShortcut("q")
     }
 
@@ -392,8 +410,26 @@ struct SettingsWindow: View {
                 Text("Off: devices on the hotspot get the internet, DNS and .lan names, but cannot reach this Mac's File Sharing, Screen Sharing or AirPlay. Devices on wired ports (e.g. a server) always can.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Lid-Closed Mode") {
-                Stepper("Turn off at \(s.lid_cutoff_percent) % battery (on battery power)", value: $s.lid_cutoff_percent, in: 20...80, step: 5)
+            Section {
+                Toggle("Keep this Mac online through the phone when Routing is off", isOn: $s.keep_mac_online)
+            } header: { Text("This Mac") } footer: {
+                Text("On: switching Routing off only stops sharing; this Mac keeps its internet from the phone.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Keep running with the lid closed", isOn: $s.auto_lid)
+                Picker("On battery, sleep after no hotspot devices for", selection: $s.idle_sleep_minutes) {
+                    Text("10 minutes").tag(10)
+                    Text("30 minutes").tag(30)
+                    Text("1 hour").tag(60)
+                    Text("2 hours").tag(120)
+                    Text("4 hours").tag(240)
+                    Text("Never").tag(0)
+                }
+                Stepper("Always sleep at \(s.lid_cutoff_percent) % battery", value: $s.lid_cutoff_percent, in: 20...80, step: 5)
+            } header: { Text("Lid closed and sleep") } footer: {
+                Text("Automatic: while devices use the hotspot, the Mac keeps running, also with the lid closed. On power it keeps running as long as sharing is on. On battery it goes to sleep once no device has used the hotspot for the time above, at the battery level above, or when it gets too hot. Devices on wired ports don't keep a battery-powered Mac awake.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Mobile data") {
                 Toggle("Warn me when today's data passes", isOn: $warnOn)
@@ -614,6 +650,17 @@ struct SharingMenu: View {
             ?? (model.status?.lan?.bridge_present ?? false)
     }
     private var selected: [String] { model.sharingPending?.ports ?? ports.filter(\.shared).map(\.ifname) }
+    /// On/Off as switched, and whether it actually runs: never "On" while nothing is shared.
+    private var stateLabel: String {
+        if model.sharingBusy { return on ? "turning on…" : "turning off…" }
+        guard on else { return "Off" }
+        if model.status?.enabled == false { return "On · starts with Routing" }
+        let kinds = Set((model.status?.faults ?? []).map(\.kind))
+        if kinds.contains("sharing_no_ports") { return "On · no port plugged in" }
+        if kinds.contains("sharing_paused_for_wifi") { return "On · paused (Wi-Fi is the source)" }
+        if kinds.contains("sharing_starting") || kinds.contains("sharing_off") { return "On · starting…" }
+        return "On"
+    }
     private var source: String { model.status?.settings?.uplink_source ?? "auto" }
     /// The Mac's Wi-Fi carries the internet (chosen, or in use now): ticking it as a hotspot would cut it.
     private var wifiIsSource: Bool { source == "wifi" || model.status?.active_source == "wifi" }
@@ -624,7 +671,7 @@ struct SharingMenu: View {
     }
 
     var body: some View {
-        Menu("Internet Sharing: \(model.sharingBusy ? (on ? "turning on…" : "turning off…") : (on ? "On" : "Off"))") {
+        Menu("Internet Sharing: \(stateLabel)") {
             Toggle("Internet Sharing", isOn: Binding(get: { on }, set: { v in
                 // switching on with nothing selected shares to Wi-Fi (the hotspot)
                 let fallback = ports.filter { $0.wifi && $0.present }.map(\.ifname)

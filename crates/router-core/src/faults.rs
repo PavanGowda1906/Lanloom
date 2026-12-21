@@ -16,7 +16,15 @@ pub enum Fault {
     PhoneLinkError(String),
     CarrierMissing,
     SharingOff,
+    /// Internet Sharing's upstream ("Share your connection from") is not TetherSource: Lanloom re-points it.
     SharingNeedsReselect,
+    /// Internet Sharing is switched on but not running: Lanloom restarts it (with backoff). Informational.
+    SharingStarting,
+    /// Internet Sharing is switched on but none of its ports exists (adapter unplugged). Informational.
+    SharingNoPorts,
+    /// Internet Sharing is switched on but left stopped: its Wi-Fi hotspot would take the Wi-Fi the Mac's own
+    /// internet comes over (source: Wi-Fi). Informational.
+    SharingPausedForWifi,
     MemberMissing(String),
     AliasMissing,
     DnsPortBusy(u32),
@@ -36,7 +44,10 @@ impl Fault {
     /// Informational faults don't make the router `Degraded` on their own.
     pub fn is_informational(&self) -> bool {
         // Internet Sharing off is a choice (the menu switch): the Mac itself is still online.
-        matches!(self, Fault::PhoneLinkHolding | Fault::VpnActive | Fault::SharingOff)
+        matches!(
+            self,
+            Fault::PhoneLinkHolding | Fault::VpnActive | Fault::SharingOff | Fault::SharingStarting | Fault::SharingNoPorts | Fault::SharingPausedForWifi
+        )
     }
     /// Needs a user action button rather than auto-repair.
     pub fn needs_user(&self) -> bool {
@@ -45,7 +56,6 @@ impl Fault {
             Fault::PhoneTetheringOff
                 | Fault::PhoneInUse(_)
                 | Fault::SharingOff
-                | Fault::SharingNeedsReselect
                 | Fault::FirewallHooksMissing
                 | Fault::DnsPortBusy(_)
         )

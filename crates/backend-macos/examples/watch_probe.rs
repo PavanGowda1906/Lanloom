@@ -24,6 +24,7 @@ fn main() {
         events::thermal_serious(watch::thermal_level()),
         watch::clamshell_closed()
     );
+    println!("lid closing sleeps the Mac: {:?}; user idle {:?}", watch::clamshell_causes_sleep(), watch::user_idle());
     rt.block_on(async move {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let ack = watch::start(tx, vec!["en11".into()]);

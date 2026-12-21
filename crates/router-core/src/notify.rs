@@ -217,12 +217,21 @@ impl Notifier {
             && self.hotspot_was_up_since.is_some_and(|t| hs_since.saturating_duration_since(t) >= SETTLE)
             && !self.hotspot_down_told
         {
-            self.push(
-                unix_ms,
-                NoticeKind::HotspotDown,
-                "Hotspot is off",
-                "Internet Sharing is off. Switch it on from Lanloom's menu (Internet Sharing) to bring it back.",
-            );
+            let faults = match &s.state {
+                Some(RouterState::Degraded(f)) => f.as_slice(),
+                _ => s.faults.as_slice(),
+            };
+            let why = if faults.contains(&Fault::SharingStarting) {
+                "Internet Sharing stopped on its own. Lanloom is restarting it; devices reconnect by themselves."
+            } else if faults.contains(&Fault::SharingPausedForWifi) {
+                "The Mac's own internet now comes over its Wi-Fi, so the Wi-Fi hotspot is paused. It comes back when the \
+                 phone does."
+            } else if faults.contains(&Fault::SharingNoPorts) {
+                "None of the ports Internet Sharing shares to is plugged in. It comes back when one is."
+            } else {
+                "Internet Sharing is off. Switch it on from Lanloom's menu (Internet Sharing) to bring it back."
+            };
+            self.push(unix_ms, NoticeKind::HotspotDown, "Hotspot is off", why);
             self.hotspot_down_told = true;
             self.hotspot_was_up_since = None;
         }

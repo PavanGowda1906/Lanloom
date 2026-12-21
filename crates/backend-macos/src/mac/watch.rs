@@ -247,23 +247,38 @@ pub fn thermal_level() -> u64 {
     state
 }
 
-/// Clamshell closed now (`AppleClamshellState`); `None` on Macs without a lid.
-pub fn clamshell_closed() -> Option<bool> {
+/// One property of the first IOService of `class` (create rule; `None` if absent).
+fn io_property(class: &std::ffi::CStr, key: &str) -> Option<CFType> {
     // SAFETY: matching dictionary consumed by IOServiceGetMatchingService; the service object is released.
     unsafe {
-        let m = IOServiceMatching(c"IOPMrootDomain".as_ptr());
+        let m = IOServiceMatching(class.as_ptr());
         let svc = IOServiceGetMatchingService(0, m);
         if svc == 0 {
             return None;
         }
-        let key = CFString::new("AppleClamshellState");
+        let key = CFString::new(key);
         let v = IORegistryEntryCreateCFProperty(svc, key.as_concrete_TypeRef(), std::ptr::null(), 0);
         IOObjectRelease(svc);
-        if v.is_null() {
-            return None;
-        }
-        CFType::wrap_under_create_rule(v).downcast::<CFBoolean>().map(bool::from)
+        if v.is_null() { None } else { Some(CFType::wrap_under_create_rule(v)) }
     }
+}
+
+/// Clamshell closed now (`AppleClamshellState`); `None` on Macs without a lid.
+pub fn clamshell_closed() -> Option<bool> {
+    io_property(c"IOPMrootDomain", "AppleClamshellState")?.downcast::<CFBoolean>().map(bool::from)
+}
+
+/// Closing the lid puts the Mac to sleep now (`AppleClamshellCausesSleep`): false with an external display in use
+/// (closed-display mode) or while sleep is disabled.
+pub fn clamshell_causes_sleep() -> Option<bool> {
+    io_property(c"IOPMrootDomain", "AppleClamshellCausesSleep")?.downcast::<CFBoolean>().map(bool::from)
+}
+
+/// Time since the last keyboard / mouse / trackpad input (`HIDIdleTime`).
+pub fn user_idle() -> Option<std::time::Duration> {
+    let v = io_property(c"IOHIDSystem", "HIDIdleTime")?;
+    let ns = v.downcast::<core_foundation::number::CFNumber>().and_then(|n| n.to_i64())?;
+    u64::try_from(ns).ok().map(std::time::Duration::from_nanos)
 }
 
 /// Start every watcher. Returns the sleep-ack handle (for `ack_sleep`). The threads live for the process; if the

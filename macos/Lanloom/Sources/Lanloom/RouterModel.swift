@@ -210,26 +210,6 @@ final class RouterModel: ObservableObject {
 
     var daemonStatus: String { DaemonCLI.describe(SMAppService.daemon(plistName: DaemonCLI.plistName).status) }
 
-    // MARK: Lid-closed mode needs an explicit confirmation (heat in a closed laptop, battery cutoff).
-    func requestLidMode(_ on: Bool) {
-        guard on else { send(.setLidMode(false)); return }
-        let p = status?.power
-        let a = NSAlert()
-        a.alertStyle = .warning
-        a.messageText = "Keep routing with the lid closed?"
-        var info = "The Mac will not sleep while the lid is closed. Keep it on a hard surface with airflow; a closed laptop runs hotter. Lanloom turns this off by itself on serious thermal pressure"
-        if let p {
-            let batt = p.battery_percent.map { "\($0)%" } ?? "no battery"
-            info += " or when the battery drops to \(p.cutoff_percent)% on battery power (now: \(batt)\(p.on_ac ? ", on AC" : "")"
-        }
-        info += ")."
-        if p?.thermal_critical == true { info += "\n\nThe Mac is already under serious thermal pressure: lid mode will not engage now." }
-        a.informativeText = info
-        a.addButton(withTitle: "Enable")
-        a.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { send(.setLidMode(true)) }
-    }
 
     func repairAll() { send(.repair("all")) }
 
@@ -265,7 +245,6 @@ final class RouterModel: ObservableObject {
     var sharingOff: Bool { status?.faults.contains { $0.kind == "sharing_off" } ?? false }
 
     var hooksMissing: Bool { status?.faults.contains { $0.kind == "firewall_hooks_missing" } ?? false }
-    var needsReselect: Bool { status?.faults.contains { $0.kind == "sharing_needs_reselect" } ?? false }
 
     func confirmRestorePf() {
         let a = NSAlert()
@@ -283,15 +262,40 @@ final class RouterModel: ObservableObject {
         }
     }
 
+    /// The broker binary macOS must give Full Disk Access to (it guards the Wi-Fi hotspot settings even from root):
+    /// the LaunchDaemon copy if that install is used, else the one inside the app.
+    var brokerBinary: String {
+        let daemon = "/Library/Application Support/Lanloom/bin/lanloomd"
+        if FileManager.default.fileExists(atPath: daemon) { return daemon }
+        return Bundle.main.bundlePath + "/Contents/Resources/bin/lanloomd"
+    }
+
+    /// Full Disk Access can only be granted by the user (macOS privacy rule, not even root may do it): open the
+    /// exact list and show the file to drag into it. The broker re-reads the hotspot settings on its own.
+    func grantFullDiskAccess() {
+        let a = NSAlert()
+        a.messageText = "Allow Lanloom to change the hotspot"
+        a.informativeText = "macOS lets only you grant this, once per signing certificate.\n\n1. System Settings opens at Full Disk Access, and Finder shows “lanloomd”.\n2. If “lanloomd” is already in the list, remove it with − (an old entry can show as on but no longer count). Then drag “lanloomd” into the list and make sure its switch is on.\n\nLanloom notices by itself within a minute."
+        a.addButton(withTitle: "Open Full Disk Access")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: brokerBinary)])
+    }
+
     /// Close the menu-bar app only: the broker keeps routing (it does not depend on the app being open).
     func quitKeepRouting() {
         heartbeat?.cancel()
         NSApp.terminate(nil)
     }
 
-    /// Explicit stop: release the lease → the broker stops routing (NAT off, TetherSource disabled — never deleted —
+    /// Explicit stop: release the lease → the broker stops sharing (NAT off, TetherSource disabled — never deleted —
     /// so Internet Sharing stops; en11 back standalone so `ssh deb` keeps working) and stays stopped, even across a
-    /// reboot, until Lanloom is opened again.
+    /// reboot, until Lanloom is opened again. This Mac keeps its internet from the phone unless Settings › This Mac
+    /// says otherwise (that setting off is the full stop).
     func quit() {
         heartbeat?.cancel()
         if let c = control {

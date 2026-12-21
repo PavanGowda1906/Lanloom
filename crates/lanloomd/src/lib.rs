@@ -47,8 +47,10 @@ pub fn status_line(s: &router_core::ipc::Status) -> String {
         None => "-".into(),
     };
     let faults: Vec<String> = s.faults.iter().map(|f| format!("{f:?}")).collect();
+    // "unreadable": the broker has no Full Disk Access (Hotspot Settings needs it)
+    let hotspot = s.hotspot.as_ref().map_or_else(|| "unreadable".to_owned(), |h| format!("{:?} ch {}", h.ssid, h.channel));
     format!(
-        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} source={} nat={} dns={} lan=[{lan}] devices={}/{} blocked={} lid={} faults=[{}]",
+        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} source={} nat={} dns={} lan=[{lan}] hotspot=[{hotspot}] devices={}/{} blocked={} lid={} faults=[{}]",
         if s.enabled { "on" } else { "off" },
         if s.lease_held { "held" } else { "none" },
         if s.uplink_installed { "phone" } else { "as-before" },

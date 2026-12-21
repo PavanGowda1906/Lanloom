@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LocalRecord, WiredConfig};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// USB serial of the phone to use; empty = automatic (the phone with USB tethering on).
@@ -34,6 +34,24 @@ pub struct Settings {
     pub uplink_source: crate::config::UplinkSource,
     /// Hotspot devices may open connections to this Mac (File Sharing, Screen Sharing, AirPlay). Off by default.
     pub allow_lan_to_mac: bool,
+    /// Keep this Mac online through the phone while Routing is off. On by default.
+    pub keep_mac_online: bool,
+    /// Keep running with the lid closed, automatically. On by default.
+    pub auto_lid: bool,
+    /// On battery: let the Mac sleep after this many minutes without a device on the hotspot (0 = never).
+    pub idle_sleep_minutes: u32,
+}
+
+/// Missing keys (a file saved by an older version) take the built-in defaults, not zero / off.
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_config(&Config::default(), 0)
+    }
+}
+
+/// 0 = never, else 5 minutes – 24 hours.
+pub fn valid_idle_minutes(m: u32) -> bool {
+    m == 0 || (5..=1440).contains(&m)
 }
 
 /// Wired ports a request adds or changes must be real Ethernet ports under their real service name (`real`: the
@@ -93,6 +111,9 @@ impl Settings {
             pause_airdrop: cfg.lan.pause_airdrop,
             allow_lan_to_mac: cfg.lan.allow_lan_to_mac,
             uplink_source: cfg.phone.uplink_source,
+            keep_mac_online: cfg.phone.keep_mac_online,
+            auto_lid: cfg.power.auto_lid,
+            idle_sleep_minutes: cfg.power.idle_sleep_minutes,
         }
     }
 
@@ -126,6 +147,9 @@ impl Settings {
         cfg.lan.pause_airdrop = self.pause_airdrop;
         cfg.lan.allow_lan_to_mac = self.allow_lan_to_mac;
         cfg.phone.uplink_source = self.uplink_source;
+        cfg.phone.keep_mac_online = self.keep_mac_online;
+        cfg.power.auto_lid = self.auto_lid;
+        cfg.power.idle_sleep_minutes = self.idle_sleep_minutes;
         cfg.dns.local_records = self.local_names.iter().map(|n| LocalRecord { name: n.name.clone(), addr: n.ip }).collect();
     }
 
@@ -150,6 +174,9 @@ impl Settings {
         }
         if !CUTOFF_RANGE.contains(&self.lid_cutoff_percent) {
             return Err(format!("The battery cutoff must be {}–{} %.", CUTOFF_RANGE.start(), CUTOFF_RANGE.end()));
+        }
+        if !valid_idle_minutes(self.idle_sleep_minutes) {
+            return Err("The sleep timeout must be never, or 5 minutes to 24 hours.".into());
         }
         if self.daily_data_warning_mb > 1_000_000 {
             return Err("The daily data warning is too large.".into());

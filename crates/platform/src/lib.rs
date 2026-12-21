@@ -231,7 +231,15 @@ pub enum CarrierHealth {
 pub enum LanFault {
     MemberMissing(String),
     AliasMissing,
+    /// Internet Sharing is switched off (its own switch): a choice, nothing to repair.
     SharingOff,
+    /// Internet Sharing is switched on but not running (no bridge): it stopped on its own (its upstream went away,
+    /// a wake, a crash). Repaired by restarting it. `uses_wifi`: the Wi-Fi is one of its ports (restarting it
+    /// turns the Wi-Fi into the hotspot, so not while the Mac's own internet comes over that Wi-Fi).
+    SharingStalled { uses_wifi: bool },
+    /// Internet Sharing is switched on, but none of the ports it shares to exists now (adapter unplugged): it can't
+    /// run until one comes back. Nothing to repair.
+    SharingNoPorts,
     DnsPortBusy(u32),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +312,8 @@ pub struct LanClient {
 pub enum RepairAction {
     ReAddMember(String),
     RestoreAlias,
+    /// Internet Sharing is switched on but not running: point it at the carrier and restart it once. Returns
+    /// without waiting for it to come up (the next passes see the bridge).
     StartSharing,
 }
 
@@ -349,6 +359,9 @@ pub struct FirewallPlan {
     pub lan_ifname: String,
     pub dns_redirect: Option<(SocketAddrV4, u16)>,
     pub nat: Option<NatSpec>,
+    /// Without `nat` (not sharing, the Mac online through the phone): guard this uplink interface only, so nothing
+    /// on the phone's side can open a connection to the Mac.
+    pub uplink_guard: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,6 +554,12 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn release_awake(&self, token: AwakeToken) -> Result<()>;
     fn ack_sleep(&self, ack: SleepAckToken) -> Result<()>;
     fn enable_lid_mode(&self, spec: &LidModeSpec) -> impl Future<Output = Result<()>> + Send;
+    /// Right after lid mode was turned off: if the lid is closed, closing it would sleep the Mac (no external
+    /// display in use) and nobody is typing, put it to sleep now (macOS does not re-check a lid that is already
+    /// closed). Ok(true) if it was sent to sleep.
+    fn sleep_if_lid_closed(&self) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
     fn disable_lid_mode(&self) -> impl Future<Output = Result<()>> + Send;
     /// `resume`: routing will start again right away (the user never stopped it). Then whatever keeps the LAN side
     /// up is left in place instead of being torn down and re-created: on macOS, disabling TetherSource makes

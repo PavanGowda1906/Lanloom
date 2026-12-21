@@ -8,7 +8,11 @@ Lanloom turns a Mac into a router whose internet comes from an Android phone ove
   server on an Ethernet cable).
 - A menu-bar app shows what is going on and gives you the controls: routing on/off, **Internet Sharing** (on/off,
   where the internet comes from, which ports it is shared to), connected devices (rename, block), live speed and data
-  used, a speed test, hotspot settings, Lid-Closed Mode and notifications.
+  used, a speed test, hotspot settings and notifications.
+- **Routing off only stops sharing:** this Mac keeps its internet from the phone (Settings › This Mac).
+- **Lid closed, automatically:** while devices use the hotspot the Mac keeps running with the lid closed; on power
+  without limit, on battery until no hotspot device has been on it for 30 min (adjustable), at the battery cutoff,
+  or when it gets too hot. No switch to remember (Settings › Lid closed and sleep).
 
 > **Status:** v1, macOS only, tested on Apple Silicon. Linux and Windows backends are stubs. Builds published on
 > GitHub Releases are **ad-hoc signed and not notarized** (see [Install](#install)).
@@ -55,8 +59,9 @@ The full design is in [PLAN.md](PLAN.md).
 - Internet Sharing's bridge (`bridge100`): wired ports you add in Settings join it while routing.
 - pf: only its own anchor `com.apple/400.lanloom`, with a reference-counted enable. The main ruleset and
   `/etc/pf.conf` are never edited.
-- IP forwarding (restored on stop), a stay-awake assertion while routing, and `pmset disablesleep` only while
-  Lid-Closed Mode is on.
+- IP forwarding (restored on stop), a stay-awake assertion while the hotspot is in use (see above), and `pmset
+  disablesleep` only while it keeps running with the lid closed. Released on battery once the hotspot is idle; if the
+  lid is already closed then (and no external display is in use, nobody is typing) the Mac is put to sleep.
 - Optionally the AirDrop radio (`awdl0`), paused while the hotspot is on (Settings › Hotspot speed, off by
   default).
 
@@ -115,16 +120,20 @@ Option A is the safer install; with Option B at least run `sudo chown -R root:wh
 ### First-time setup
 
 1. On the phone: plug in the cable and turn on **USB tethering** (Settings › Hotspot & tethering).
-2. On the Mac, once: System Settings › General › Sharing › **Internet Sharing** (ⓘ): share your connection from
-   **TetherSource**, and set the Wi-Fi name and password. After that, everything else is in Lanloom's menu.
+2. Nothing to set up in System Settings › Sharing: Lanloom points Internet Sharing at **TetherSource** itself (and
+   puts it back whenever something else changes it), and the menu switches sharing on and off. Only on a Mac whose
+   hotspot was never set up at all, set its password once there: macOS creates the password's keychain entry then,
+   and Lanloom changes it from Hotspot Settings afterwards.
 3. **Full Disk Access for the service (needed for Hotspot Settings).** macOS protects the Wi-Fi settings file even
-   from root services, so Lanloom can't read or change the hotspot's name, channel or security without it. System
-   Settings › Privacy & Security › **Full Disk Access** › **+** › ⌘⇧G and add
+   from root services, and only you can grant this (no program may grant it to itself, even as root). The menu shows
+   **Hotspot Settings: Allow Access…** while it is missing: it opens the list and shows the file to drag in.
+   By hand: System Settings › Privacy & Security › **Full Disk Access** › **+** › ⌘⇧G and add
    `/Library/Application Support/Lanloom/bin/lanloomd` (Option A, LaunchDaemon install) or
-   `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd` (Login Items install), switched on. Then restart it:
-   `sudo launchctl kickstart -k system/dev.lanloom.broker`. Updates keep the permission (same signing certificate).
+   `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd` (Login Items install), switched on. No restart
+   needed: the running service notices within a minute. Updates keep the permission (same signing certificate).
    The installer says when it created a new certificate (first install, or the first after the move to the
-   root-only keychain): then switch the entry off and on (or remove and re-add it) once.
+   root-only keychain): then **remove the old entry with − and add it again**. Switching the old entry off and on
+   is not enough: it stays tied to the old certificate while still showing as on.
 4. Open Lanloom from the menu bar and switch **Routing** on.
 
 ### Using it
@@ -137,7 +146,7 @@ Option A is the safer install; with Option B at least run `sudo chown -R root:wh
   their internet.
 - **Hotspot Settings…**: name, password, channel (2.4 GHz 1–11, 5 GHz 36–48 and 149–161) and security.
 - **Settings…**: phone choice, DNS, wired ports with their own network, local `.lan` names, AirDrop pause,
-  Lid-Closed Mode cutoff, daily data warning.
+  keeping this Mac online with Routing off, lid closed and sleep, daily data warning.
 
 ---
 
@@ -204,7 +213,11 @@ tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build
   helper) holds the phone's USB tethering. Only one program can drive the phone; while the other one has it,
   hotspot devices have no internet. Quit it, or disable it for good with `sudo scripts/retire-legacy.sh` (asks
   before each change and writes an undo script). Lanloom connects on its own a few seconds after it lets go.
-- **Hotspot Settings… greyed out:** the service has no Full Disk Access (see First-time setup, step 3).
+- **"Hotspot Settings: Allow Access…" in the menu:** the service has no Full Disk Access (see First-time setup,
+  step 3).
+- **Internet Sharing stopped on its own** (a wake, the phone re-plugged, its upstream changed in System Settings):
+  Lanloom points it back at TetherSource and restarts it after 25 s, then with backoff (45 s, 90 s, 3 min, 5 min,
+  every 10 min); the menu says "starting…" meanwhile. **Repair Connections** retries at once.
 - **Ethernet speed:** a 100 Mbit/s USB Ethernet adapter caps a wired device near 94 Mbit/s; use a gigabit adapter
   to get the phone's full speed.
 

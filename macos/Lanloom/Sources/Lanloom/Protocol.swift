@@ -41,6 +41,9 @@ enum Request {
                 "pause_airdrop": s.pause_airdrop,
                 "uplink_source": s.uplink_source,
                 "allow_lan_to_mac": s.allow_lan_to_mac,
+                "keep_mac_online": s.keep_mac_online,
+                "auto_lid": s.auto_lid,
+                "idle_sleep_minutes": s.idle_sleep_minutes,
             ] as [String: Any]]
         case .setSharing(let on, let ports): return ["op": "set_sharing", "enabled": on, "ports": ports]
         case .setHotspot(let ssid, let channel, let security, let password):
@@ -96,7 +99,10 @@ struct Fault: Decodable, Hashable {
         case "phone_in_use": return "Quit \(Fault.holderName(detail)): it holds the phone's USB tethering"
         case "carrier_missing": return "TetherSource missing or disabled"
         case "sharing_off": return "Internet Sharing is off"
-        case "sharing_needs_reselect": return "Re-select TetherSource in Sharing settings"
+        case "sharing_needs_reselect": return "Pointing Internet Sharing at TetherSource…"
+        case "sharing_starting": return "Internet Sharing is switched on but not running: restarting it"
+        case "sharing_no_ports": return "Internet Sharing: none of its ports is plugged in"
+        case "sharing_paused_for_wifi": return "Wi-Fi hotspot paused: the Mac's internet comes over Wi-Fi"
         case "member_missing": return "\(detail ?? "wired port") not in the bridge"
         case "alias_missing": return "LAN alias missing"
         case "dns_port_busy": return "DNS port busy (pid \(detail ?? "?"))"
@@ -229,6 +235,9 @@ struct SettingsView: Decodable, Hashable {
     var pause_airdrop: Bool
     var uplink_source: String // "auto" | "phone" | "wifi"
     var allow_lan_to_mac: Bool
+    var keep_mac_online: Bool = true
+    var auto_lid: Bool = true
+    var idle_sleep_minutes: Int = 30
 }
 
 extension SettingsView {
@@ -237,6 +246,7 @@ extension SettingsView {
         enum K: String, CodingKey {
             case usb_serial, hold_grace_secs, dns_upstreams, phone_dns_fallback, lid_cutoff_percent, daily_data_warning_mb
             case wired_ports, local_names, pause_airdrop, uplink_source, allow_lan_to_mac
+            case keep_mac_online, auto_lid, idle_sleep_minutes
         }
         let c = try decoder.container(keyedBy: K.self)
         self.init(
@@ -250,7 +260,10 @@ extension SettingsView {
             local_names: try c.decodeIfPresent([LocalNameSetting].self, forKey: .local_names) ?? [],
             pause_airdrop: try c.decodeIfPresent(Bool.self, forKey: .pause_airdrop) ?? false,
             uplink_source: try c.decodeIfPresent(String.self, forKey: .uplink_source) ?? "auto",
-            allow_lan_to_mac: try c.decodeIfPresent(Bool.self, forKey: .allow_lan_to_mac) ?? false)
+            allow_lan_to_mac: try c.decodeIfPresent(Bool.self, forKey: .allow_lan_to_mac) ?? false,
+            keep_mac_online: try c.decodeIfPresent(Bool.self, forKey: .keep_mac_online) ?? true,
+            auto_lid: try c.decodeIfPresent(Bool.self, forKey: .auto_lid) ?? true,
+            idle_sleep_minutes: try c.decodeIfPresent(Int.self, forKey: .idle_sleep_minutes) ?? 30)
     }
 }
 

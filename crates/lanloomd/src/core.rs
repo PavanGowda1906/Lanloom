@@ -1,7 +1,7 @@
 //! The broker's single-threaded owner of state: lease, enabled flag, lid desire, supervisor.
 //!
 //! Routing runs whenever `enabled` (the menu's Routing toggle, persisted) is on and the user has not explicitly
-//! stopped it ("Stop Routing & Quit", persisted until the app is opened again). It does NOT depend on the app being
+//! stopped it ("Stop Sharing & Quit", persisted until the app is opened again). It does NOT depend on the app being
 //! alive: a missed heartbeat, an app crash or no app at all (boot before login) never tears the network down. Every
 //! teardown disables TetherSource, which makes macOS stop Internet Sharing, so only the user may cause one. The lease
 //! now only decides which app instance may change settings.
@@ -38,10 +38,17 @@ pub struct Core<B: PlatformBackend, D: DataPlane> {
     sup: Supervisor<B, D>,
     lease: Lease,
     enabled: bool,
-    /// The user chose "Stop Routing & Quit"; cleared when the app connects again.
+    /// The user chose "Stop Sharing & Quit"; cleared when the app connects again.
     stopped: bool,
     lease_seen: bool,
-    lid: bool,
+    /// Last sign the hotspot is used (a device on it, sharing started, the lid opened, the battery took over):
+    /// on battery the Mac may sleep once it has been quiet for `idle_sleep_minutes`.
+    last_activity: tokio::time::Instant,
+    /// Facts the activity clock follows (edges reset it).
+    was_run: bool,
+    was_on_ac: Option<bool>,
+    /// When a battery-powered Mac stops being kept awake (wakes the loop then).
+    awake_deadline: Option<tokio::time::Instant>,
     state_dir: PathBuf,
     power: PowerFn,
     events: broadcast::Sender<Status>,
@@ -127,7 +134,10 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             enabled,
             stopped,
             lease_seen: false,
-            lid: false,
+            last_activity: tokio::time::Instant::now(),
+            was_run: false,
+            was_on_ac: None,
+            awake_deadline: None,
             state_dir,
             power,
             events,
@@ -158,6 +168,11 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             arp: Vec::new(),
             probe_answered: String::new(),
         }
+    }
+
+    /// Tests: drive the supervisor directly (shutdown path).
+    pub fn sup_mut(&mut self) -> &mut Supervisor<B, D> {
+        &mut self.sup
     }
 
     pub fn status(&self) -> Status {
@@ -213,10 +228,12 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let s = platform::HotspotSettings { ssid, channel, security, sharing_on: cur.sharing_on };
         let r = self.sup.backend().set_hotspot_settings(&s, password.as_deref()).await;
         self.refresh_hotspot().await;
+        // it restarted Internet Sharing itself: the stall grace period starts over from here
+        self.sup.hold_sharing_repair(false);
         match r {
             Ok(a) if a.restarted && !a.back_up => Err((
                 ErrorCode::Internal,
-                "Saved, but Internet Sharing has not come back yet. If it stays off, switch it on in System Settings › Sharing.".into(),
+                "Saved. Internet Sharing has not come back yet; Lanloom keeps restarting it on its own.".into(),
             )),
             Ok(a) => {
                 tracing::info!("hotspot settings applied (sharing restarted: {})", a.restarted);
@@ -244,11 +261,12 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         // "applying" from `sharing_applying`) and other requests are not held up.
         self.sharing_applying = true;
         self.sharing_error = None;
+        self.sup.hold_sharing_repair(true);
         let (b, tx) = (Arc::clone(self.sup.backend()), self.sharing_tx.clone());
         tokio::spawn(async move {
             let r = b.set_internet_sharing(enabled, &ports).await.map_err(|e| e.to_string()).and_then(|a| {
                 if enabled && a.restarted && !a.back_up {
-                    Err("Internet Sharing has not come back yet. If it stays off, switch it on in System Settings › Sharing.".into())
+                    Err("Internet Sharing has not come back yet; Lanloom keeps restarting it on its own.".into())
                 } else {
                     Ok(a)
                 }
@@ -261,6 +279,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
     /// The background sharing change finished.
     pub async fn sharing_done(&mut self, r: Result<platform::HotspotApplied, String>) {
         self.sharing_applying = false;
+        self.sup.hold_sharing_repair(false);
         if let Err(e) = &r {
             tracing::warn!("Internet Sharing change: {e}");
         }
@@ -300,6 +319,47 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let _ = if self.stopped { std::fs::write(p, "1") } else { std::fs::remove_file(p) };
     }
 
+    /// Keep the Mac awake (and, with automatic lid mode, running with the lid closed) only while it is useful: see
+    /// `lid::keep_awake`. On power without limit; on battery until no device has used the hotspot for the timeout.
+    fn plan_awake(&mut self, run: bool) {
+        let now = tokio::time::Instant::now();
+        let st = self.status();
+        let lan_up = st.lan.as_ref().is_some_and(|l| l.bridge_present);
+        let starting = st.faults.iter().any(|f| matches!(f, router_core::faults::Fault::SharingStarting));
+        let sharing = run && (lan_up || starting);
+        let p = (self.power)();
+        // Only devices on the Wi-Fi hotspot count: a wired server (always answering) would otherwise keep a
+        // battery-powered Mac awake for ever. On power there is no timeout anyway.
+        let in_use = st.devices.iter().any(|d| d.online && !d.wired);
+        let unplugged = self.was_on_ac == Some(true) && !p.on_ac;
+        // Routing switched on (not a sharing restart: a wake or a repair must not buy a closed Mac another window)
+        let switched_on = run && !self.was_run;
+        if in_use || switched_on || unplugged {
+            self.last_activity = now;
+        }
+        self.was_run = run;
+        self.was_on_ac = Some(p.on_ac);
+        let power = self.sup.config().power.clone();
+        let idle = (power.idle_sleep_minutes > 0).then(|| Duration::from_secs(u64::from(power.idle_sleep_minutes) * 60));
+        let quiet = now.saturating_duration_since(self.last_activity);
+        let keep = router_core::lid::keep_awake(sharing, p, power.lid_cutoff_percent, idle, quiet);
+        if keep != self.sup.desired.keep_awake {
+            tracing::info!(
+                "keep awake: {} (sharing {sharing}, on power {}, battery {:?}%, quiet {} min)",
+                if keep { "on" } else { "off" },
+                p.on_ac,
+                p.battery_percent,
+                quiet.as_secs() / 60
+            );
+        }
+        self.awake_deadline = match idle {
+            Some(t) if keep && !p.on_ac => Some(self.last_activity + t + Duration::from_millis(50)),
+            _ => None,
+        };
+        self.sup.desired.keep_awake = keep;
+        self.sup.desired.lid_mode = keep && power.auto_lid;
+    }
+
     fn persist_enabled(&self) {
         let _ = std::fs::create_dir_all(&self.state_dir);
         let _ = std::fs::write(self.state_dir.join("enabled"), if self.enabled { "1" } else { "0" });
@@ -336,8 +396,15 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             );
         }
         self.sup.desired.run = run;
-        self.sup.desired.lid_mode = self.lid;
+        self.sup.desired.mac_online = self.sup.config().phone.keep_mac_online;
+        self.plan_awake(run);
         self.sup.step().await;
+        // The pass just read the bridge: a device that joined counts now, not a pass later.
+        let before = (self.sup.desired.keep_awake, self.sup.desired.lid_mode);
+        self.plan_awake(run);
+        if (self.sup.desired.keep_awake, self.sup.desired.lid_mode) != before {
+            self.sup.step().await;
+        }
         // The device list was just refreshed: feed its traffic signal to presence before publishing, so a device
         // that just joined is never shown (or announced) as away for the moment until the next meter sample.
         self.observe_bridge_snapshot();
@@ -536,8 +603,8 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 };
             }
             Request::ReleaseLease => self.lease.release(conn).map_err(lease_err).map(|()| {
-                // Explicit "Stop Routing & Quit": the only app action that tears the network down.
-                tracing::info!("stopped by the user (Stop Routing & Quit)");
+                // Explicit "Stop Sharing & Quit": the only app action that tears the network down.
+                tracing::info!("stopped by the user (Stop Sharing & Quit)");
                 self.stopped = true;
                 self.persist_stopped();
             }),
@@ -550,8 +617,10 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 Ok(())
             }
             Request::SetLidMode { enabled } => {
-                self.lid = enabled;
-                Ok(())
+                // Older apps' menu switch: it now turns automatic lid mode on or off (a setting).
+                let mut s = router_core::settings::Settings::from_config(self.sup.config(), self.data_warning_mb);
+                s.auto_lid = enabled;
+                self.set_settings(s).await
             }
             Request::Repair { action } => {
                 tracing::info!("repair requested: {action:?}");
@@ -627,6 +696,13 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 self.sup.after_wake();
                 self.tick().await;
             }
+            PlatformEvent::Power(PowerEvent::ClamshellChanged { closed }) => {
+                if !closed {
+                    // someone opened the lid: the Mac is in use, give the hotspot a fresh window
+                    self.last_activity = tokio::time::Instant::now();
+                }
+                self.tick().await;
+            }
             PlatformEvent::FirewallTampered => {
                 self.sup.request_deep_check();
                 self.tick().await;
@@ -691,6 +767,8 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             }
             let lease_deadline = self.lease.expires_at(now()).map(tokio::time::Instant::from_std);
             let dp_retry = self.sup.dataplane_retry_at();
+            let sharing_retry = self.sup.sharing_retry_at();
+            let awake_deadline = self.awake_deadline;
             tokio::select! {
                 m = rx.recv() => match m {
                     Some(CoreMsg::Request { conn, req, reply }) => {
@@ -737,6 +815,8 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 }
                 _ = sleep_until(lease_deadline) => self.tick().await,
                 _ = sleep_until(dp_retry) => self.tick().await,
+                _ = sleep_until(sharing_retry) => self.tick().await,
+                _ = sleep_until(awake_deadline) => self.tick().await,
                 _ = safety.tick() => self.safety_tick().await,
                 _ = meter.tick() => {
                     self.meter_tick();
@@ -756,9 +836,8 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         tracing::info!("broker stopping: tearing down");
         self.save_usage();
         self.enabled = false;
-        self.lid = false;
-        self.sup.desired.run = false;
-        self.sup.desired.lid_mode = false;
+        // full teardown, the Mac's own uplink included, and never a sleep (a restart or shutdown is under way)
+        self.sup.begin_shutdown();
         self.sup.step().await;
     }
 }

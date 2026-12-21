@@ -722,3 +722,182 @@ async fn sharing_off_by_choice_still_runs_and_wifi_without_any_phone_runs() {
     assert_eq!(p.state, RouterState::Running, "faults {:?} calls {:?}", p.faults, b.calls());
     assert_eq!(b.lock().firewall.as_ref().and_then(|f| f.nat.as_ref()).map(|n| n.ext_ifname.clone()).as_deref(), Some("en0"));
 }
+
+fn kicks(b: &FakeBackend) -> usize {
+    b.calls().iter().filter(|c| c.contains("StartSharing")).count()
+}
+
+/// The 2026-12-21 failure: Internet Sharing switched on but not running (its upstream went away). Lanloom restarts
+/// it on its own, after a grace period (it may just be starting), and not again while it is coming up.
+#[tokio::test(start_paused = true)]
+async fn stalled_sharing_is_restarted_after_grace_then_runs() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    {
+        let mut st = b.lock();
+        st.knobs.no_bridge = true;
+        st.knobs.sharing_stalled = true;
+        st.knobs.sharing_starts_on_kick = true;
+    }
+    let p = s.step().await.clone();
+    assert!(p.faults.contains(&Fault::SharingStarting), "{:?}", p.faults);
+    assert!(!matches!(p.state, RouterState::Degraded(_)), "starting is not a failure: {:?}", p.state);
+    for _ in 0..10 {
+        s.step().await;
+    }
+    assert_eq!(kicks(&b), 0, "not restarted inside the grace period (Sharing takes 10-30 s to start)");
+    tokio::time::advance(router_core::supervisor::SHARING_GRACE).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 1, "restarted once the grace period is over");
+    let p = s.step().await.clone();
+    assert!(!p.faults.iter().any(|f| matches!(f, Fault::SharingStarting | Fault::SharingOff)), "{:?}", p.faults);
+    assert_eq!(s.sharing_restarts(), 1, "kept until it has run stably");
+    tokio::time::advance(router_core::supervisor::SHARING_STABLE_AFTER).await;
+    s.step().await;
+    assert_eq!(s.sharing_restarts(), 0, "running stably clears the count");
+}
+
+/// 2026-12-21's shape: it comes up after a restart, then dies again within seconds, over and over. The count must
+/// keep growing (longer and longer waits, then an error), not start over at each short-lived start.
+#[tokio::test(start_paused = true)]
+async fn sharing_that_starts_then_dies_backs_off_further_each_time() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    let die = |b: &FakeBackend| {
+        let mut st = b.lock();
+        st.knobs.no_bridge = true;
+        st.knobs.sharing_stalled = true;
+        st.knobs.sharing_starts_on_kick = true;
+    };
+    die(&b);
+    s.step().await;
+    tokio::time::advance(router_core::supervisor::SHARING_GRACE).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 1);
+    for n in 1..=4u32 {
+        s.step().await; // up again (the kick brought it back)...
+        tokio::time::advance(std::time::Duration::from_secs(14)).await;
+        die(&b); // ...and dead 14 s later
+        s.step().await;
+        // not again before the grown backoff
+        tokio::time::advance(router_core::supervisor::sharing_restart_backoff(n) - std::time::Duration::from_secs(20)).await;
+        s.step().await;
+        assert_eq!(kicks(&b) as u32, n, "attempt {n}: waits out the backoff");
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        s.step().await;
+        assert_eq!(kicks(&b) as u32, n + 1, "attempt {n}: then restarts");
+    }
+    assert!(s.sharing_restarts() >= router_core::supervisor::SHARING_KICKS_BEFORE_ERROR);
+}
+
+/// A sharing that will not stay up is retried with backoff (each restart drops the hotspot), and after a few tries
+/// the failure is shown as an error, not as "starting" forever.
+#[tokio::test(start_paused = true)]
+async fn sharing_that_never_starts_backs_off_and_surfaces_an_error() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    b.lock().knobs.no_bridge = true;
+    b.lock().knobs.sharing_stalled = true;
+    s.step().await;
+    tokio::time::advance(router_core::supervisor::SHARING_GRACE).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 1);
+    for _ in 0..20 {
+        s.step().await;
+    }
+    assert_eq!(kicks(&b), 1, "no restart storm between attempts");
+    for n in 1..router_core::supervisor::SHARING_KICKS_BEFORE_ERROR {
+        tokio::time::advance(router_core::supervisor::sharing_restart_backoff(n)).await;
+        s.step().await;
+    }
+    assert_eq!(kicks(&b) as u32, router_core::supervisor::SHARING_KICKS_BEFORE_ERROR);
+    let p = s.step().await.clone();
+    assert!(
+        p.faults.iter().any(|f| matches!(f, Fault::BackendError(e) if e.contains("does not stay on"))),
+        "{:?}",
+        p.faults
+    );
+    // Repair Connections tries again at once
+    s.repair(router_core::ipc::RepairKind::All).await;
+    s.step().await;
+    assert_eq!(kicks(&b) as u32, router_core::supervisor::SHARING_KICKS_BEFORE_ERROR + 1);
+}
+
+/// Switched off by the user, or held while the broker applies the user's own change: never restarted.
+#[tokio::test(start_paused = true)]
+async fn sharing_switched_off_or_being_changed_is_never_restarted() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    b.lock().knobs.no_bridge = true; // switched off
+    s.step().await;
+    tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 0, "off is a choice");
+
+    b.lock().knobs.sharing_stalled = true; // the user switched it on: the broker restarts it itself
+    s.hold_sharing_repair(true);
+    s.step().await;
+    tokio::time::advance(std::time::Duration::from_secs(120)).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 0, "not under the user's own change");
+    s.hold_sharing_repair(false);
+    s.step().await;
+    assert_eq!(kicks(&b), 0, "the grace period starts over after the change");
+    tokio::time::advance(router_core::supervisor::SHARING_GRACE).await;
+    s.step().await;
+    assert_eq!(kicks(&b), 1);
+}
+
+/// Internet Sharing pointed at another service (System Settings, a phone interface macOS made, a recreated
+/// TetherSource): re-pointed without the user.
+#[tokio::test]
+async fn sharing_upstream_changed_behind_our_back_is_repointed() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    s.request_deep_check();
+    let n = |b: &FakeBackend| b.calls().iter().filter(|c| c.starts_with("ensure_carrier")).count();
+    let before = n(&b);
+    b.lock().knobs.sharing_not_primary = true;
+    let p = s.step().await.clone();
+    assert_eq!(n(&b), before + 1, "re-pointed");
+    assert!(!p.faults.contains(&Fault::SharingNeedsReselect), "{:?}", p.faults);
+    assert!(!b.lock().knobs.sharing_not_primary);
+}
+
+/// The broker sleeps until the next restart is due: never a deadline in the past (that would spin its loop), and
+/// none while the plan leaves sharing down on purpose.
+#[tokio::test(start_paused = true)]
+async fn sharing_retry_deadline_is_future_only() {
+    let b = FakeBackend::new();
+    let mut s = sup(&b);
+    s.desired.run = true;
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    s.step().await;
+    assert!(s.sharing_retry_at().is_none(), "running: nothing due");
+    b.lock().knobs.no_bridge = true;
+    b.lock().knobs.sharing_stalled = true;
+    s.step().await;
+    let due = s.sharing_retry_at().expect("stalled: a restart is due after the grace period");
+    assert!(due > tokio::time::Instant::now());
+    tokio::time::advance(router_core::supervisor::SHARING_GRACE * 2).await;
+    // past the deadline without a pass (the plan may also have chosen not to restart): no deadline in the past
+    assert!(s.sharing_retry_at().is_none_or(|t| t > tokio::time::Instant::now()));
+    s.step().await;
+    assert_eq!(kicks(&b), 1);
+    assert!(s.sharing_retry_at().is_some_and(|t| t > tokio::time::Instant::now()), "next attempt scheduled");
+}

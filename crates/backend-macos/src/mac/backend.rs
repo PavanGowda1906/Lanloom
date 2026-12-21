@@ -17,6 +17,9 @@ use crate::phone_link::host::{self, MacPhoneLink};
 
 /// The AirDrop / Continuity radio (Apple Wireless Direct Link).
 const AWDL: &str = "awdl0";
+/// Internet Sharing's upstream placeholder service ("Share your connection from"), on loopback.
+const CARRIER_NAME: &str = "TetherSource";
+const CARRIER_IF: &str = "lo0";
 /// Present while Lanloom holds that radio down (removed when it is given back).
 const AIRDROP_JOURNAL: &str = "airdrop.journal";
 
@@ -135,9 +138,94 @@ impl MacBackend {
             .unwrap_or_else(|| "en0".into())
     }
 
+    /// Point Internet Sharing's upstream ("Share your connection from") at TetherSource, looked up live (its id
+    /// changes if it is ever recreated). Ok(true) if it had to be changed.
+    fn point_sharing_at_carrier(&self) -> Result<bool> {
+        if !self.dynamic_store {
+            return Ok(false);
+        }
+        let id = hotspot::service_id(CARRIER_NAME, CARRIER_IF)
+            .ok_or_else(|| BackendError::NotFound(format!("the {CARRIER_NAME} network service")))?;
+        let changed = hotspot::point_sharing_at(&id, CARRIER_IF, CARRIER_NAME).map_err(BackendError::Other)?;
+        if changed {
+            tracing::info!("Internet Sharing now shares from {CARRIER_NAME} ({id})");
+        }
+        Ok(changed)
+    }
+
+    /// The Wi-Fi interface, looked up once (read on every reconcile pass; no subprocess each time).
+    fn wifi_if(&self) -> String {
+        static WIFI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        WIFI.get_or_init(|| self.wifi_ifname()).clone()
+    }
+
+    /// `name` if it is Internet Sharing's own bridge (its access point or a port it shares to is a member): virtual
+    /// machines create bridge1NN interfaces too, and one of those must not hide a stopped Internet Sharing.
+    fn sharing_bridge(&self, name: &str) -> Option<parse::BridgeInfo> {
+        let b = self.bridge(name)?;
+        if !self.dynamic_store {
+            return Some(b); // unit tests: scripted bridges
+        }
+        let shared = hotspot::sharing_devices();
+        b.members.iter().any(|m| m.starts_with("ap") || shared.contains(m)).then_some(b)
+    }
+
+    /// No sharing bridge: switched off (a choice), switched on but stopped (repairable), or switched on with none
+    /// of its ports present (an unplugged adapter: nothing to repair until it is back).
+    fn why_no_bridge(&self) -> LanFault {
+        if !self.dynamic_store || !hotspot::sharing_enabled() {
+            return LanFault::SharingOff;
+        }
+        let present: Vec<String> = hotspot::sharing_devices().into_iter().filter(|d| host::if_index(d).is_some()).collect();
+        if !present.is_empty() {
+            let wifi = self.wifi_if();
+            LanFault::SharingStalled { uses_wifi: present.contains(&wifi) }
+        } else {
+            LanFault::SharingNoPorts
+        }
+    }
+
+    /// Restart an Internet Sharing that is switched on but not running: point it at TetherSource, then switch it
+    /// off and on the way System Settings does. Returns without waiting for it to come up (10–30 s): the next
+    /// passes see the bridge, and the supervisor spaces the attempts.
+    async fn kick_sharing(&self, bridge: &str) -> Result<()> {
+        if !self.dynamic_store {
+            return Err(BackendError::Unsupported("Internet Sharing in unit tests"));
+        }
+        self.point_sharing_at_carrier()?;
+        if !hotspot::sharing_enabled() {
+            return Ok(()); // switched off meanwhile: a choice
+        }
+        if self.sharing_bridge(bridge).is_some() {
+            return Ok(()); // came up on its own meanwhile
+        }
+        tracing::info!("Internet Sharing: restarting (switched on but not running)");
+        hotspot::set_sharing(false).map_err(BackendError::Other)?;
+        // let configd stop whatever is left of the old instance before it is started again
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut on = hotspot::set_sharing(true);
+        if on.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            on = hotspot::set_sharing(true);
+        }
+        on.map_err(|e| BackendError::Other(format!("switching Internet Sharing back on: {e}")))
+    }
+
+    /// Internet Sharing shares from TetherSource (None: not readable here, or TetherSource does not exist).
+    fn sharing_points_at_carrier(&self) -> Option<bool> {
+        if !self.dynamic_store {
+            return None;
+        }
+        let id = hotspot::service_id(CARRIER_NAME, CARRIER_IF)?;
+        Some(hotspot::sharing_primary_service().as_deref() == Some(id.as_str()))
+    }
+
     /// Restart Internet Sharing once (it reads its settings when it starts) and wait for the bridge to return.
     /// Ok((went_down, back_up)).
     async fn restart_sharing(&self) -> Result<(bool, bool)> {
+        if let Err(e) = self.point_sharing_at_carrier() {
+            tracing::warn!("pointing Internet Sharing at {CARRIER_NAME}: {e}");
+        }
         hotspot::set_sharing(false).map_err(BackendError::Other)?;
         let went_down = self.wait_iface("bridge100", false, 15).await;
         let mut on = hotspot::set_sharing(true);
@@ -145,7 +233,7 @@ impl MacBackend {
             tokio::time::sleep(Duration::from_secs(1)).await;
             on = hotspot::set_sharing(true);
         }
-        on.map_err(|e| BackendError::Other(format!("turning Internet Sharing back on: {e} — switch it on in System Settings")))?;
+        on.map_err(|e| BackendError::Other(format!("turning Internet Sharing back on: {e} (Lanloom retries on its own)")))?;
         let back_up = self.wait_iface("bridge100", true, 30).await;
         Ok((went_down, back_up))
     }
@@ -357,22 +445,30 @@ impl PlatformBackend for MacBackend {
 
     async fn lan_status(&self, spec: &LanSpec) -> Result<LanStatus> {
         let services = self.services().unwrap_or_default();
-        let carrier = services.iter().find(|s| s.name == "TetherSource");
+        let carrier = services.iter().find(|s| s.name == CARRIER_NAME);
         let upstream_carrier = match carrier {
             None => CarrierHealth::Missing,
             Some(s) if !s.enabled => CarrierHealth::Disabled,
             Some(_) => {
-                let ip = self.run(&["networksetup", "-getinfo", "TetherSource"]).ok().and_then(|o| parse::service_ip(&o.stdout));
-                if ip == Some(Ipv4Addr::new(172, 20, 42, 42)) { CarrierHealth::Ok } else { CarrierHealth::WrongAddress }
+                let ip = self.run(&["networksetup", "-getinfo", CARRIER_NAME]).ok().and_then(|o| parse::service_ip(&o.stdout));
+                if ip != Some(Ipv4Addr::new(172, 20, 42, 42)) {
+                    CarrierHealth::WrongAddress
+                } else if self.sharing_points_at_carrier() == Some(false) {
+                    // Internet Sharing shares from another service: it stops as soon as that one goes away
+                    // (2026-12-21: the phone's own en9, there for 14 s while it enumerated).
+                    CarrierHealth::NotPrimaryForSharing
+                } else {
+                    CarrierHealth::Ok
+                }
             }
         };
         let mut faults = Vec::new();
         let absent_members: Vec<String> =
             spec.wired_members.iter().filter(|m| !self.iface_exists(&m.ifname)).map(|m| m.ifname.clone()).collect();
-        let (bridge_present, info) = match self.bridge(&spec.bridge_ifname) {
+        let (bridge_present, info) = match self.sharing_bridge(&spec.bridge_ifname) {
             Some(b) => (true, b),
             None => {
-                faults.push(LanFault::SharingOff);
+                faults.push(self.why_no_bridge());
                 (false, parse::BridgeInfo::default())
             }
         };
@@ -430,7 +526,7 @@ impl PlatformBackend for MacBackend {
                 Some((a, p)) => self.run_ok(&["ifconfig", &spec.bridge_ifname, "alias", &format!("{a}/{p}")]).map(|_| ()),
                 None => Ok(()),
             },
-            RepairAction::StartSharing => Err(BackendError::Unsupported("programmatic Internet Sharing start (T0.8)")),
+            RepairAction::StartSharing => self.kick_sharing(&spec.bridge_ifname).await,
         }
     }
 
@@ -444,8 +540,7 @@ impl PlatformBackend for MacBackend {
             None => {
                 self.run_ok(&["networksetup", "-createnetworkservice", name, &spec.ifname])?;
                 self.run_ok(&["networksetup", "-setmanual", name, &ip, &mask])?;
-                // TODO(M4/T4.4): re-point com.apple.nat NAT.PrimaryService via SCPreferences; until then the UI shows
-                // SharingNeedsReselect (user re-selects the upstream once in System Settings › Sharing).
+                // new service id: Internet Sharing is re-pointed below
                 CarrierOutcome::Recreated
             }
             Some(s) => {
@@ -465,6 +560,14 @@ impl PlatformBackend for MacBackend {
                 o
             }
         };
+        // Internet Sharing must share from this service, whatever it was set to (System Settings, a phone's own
+        // interface, an older TetherSource). A failure here is not the carrier's: it shows as a LAN fault and is
+        // retried, so the Mac's own routing goes on.
+        if name == CARRIER_NAME
+            && let Err(e) = self.point_sharing_at_carrier()
+        {
+            tracing::warn!("pointing Internet Sharing at {name}: {e}");
+        }
         Ok(CarrierToken { service_id: name.to_owned(), outcome })
     }
 
@@ -558,8 +661,10 @@ impl PlatformBackend for MacBackend {
 
     async fn firewall_intact(&self) -> Result<bool> {
         let info = self.run_ok(&["pfctl", "-s", "info"])?.stdout;
-        let ours = self.run_ok(&["pfctl", "-a", ANCHOR, "-s", "nat"])?.stdout;
-        Ok(info.contains("Status: Enabled") && !ours.trim().is_empty())
+        let nat = self.run_ok(&["pfctl", "-a", ANCHOR, "-s", "nat"])?.stdout;
+        // a guard-only rule set (not sharing) has rules but no NAT
+        let rules = self.run_ok(&["pfctl", "-a", ANCHOR, "-s", "rules"])?.stdout;
+        Ok(info.contains("Status: Enabled") && !(nat.trim().is_empty() && rules.trim().is_empty()))
     }
 
     async fn clear_firewall(&self) -> Result<()> {
@@ -641,13 +746,17 @@ impl PlatformBackend for MacBackend {
             hotspot::set_sharing(false).map_err(BackendError::Other)?;
             return Ok(HotspotApplied { restarted: false, back_up: false });
         }
-        if let Some(src) = hotspot::sharing_source_device()
-            && ports.contains(&src)
-        {
-            return Err(BackendError::Other(format!(
-                "{src} is the connection Internet Sharing shares from, so it can't also be shared to. Change \"Share \
-                 your connection from\" to TetherSource in System Settings › Sharing."
-            )));
+        // Share from TetherSource, never from a port or a phone interface that may vanish any moment.
+        if let Err(e) = self.point_sharing_at_carrier() {
+            tracing::warn!("pointing Internet Sharing at {CARRIER_NAME}: {e}");
+            if let Some(src) = hotspot::sharing_source_device()
+                && ports.contains(&src)
+            {
+                return Err(BackendError::Other(format!(
+                    "{src} is the connection Internet Sharing shares from, so it can't also be shared to, and \
+                     Lanloom could not switch it to {CARRIER_NAME} ({e}). Switch Routing on first."
+                )));
+            }
         }
         tracing::info!("Internet Sharing: to devices using {ports:?}");
         hotspot::set_sharing_devices(ports).map_err(BackendError::Other)?;
@@ -668,9 +777,7 @@ impl PlatformBackend for MacBackend {
         if !self.dynamic_store {
             return None;
         }
-        // read on every reconcile pass: look the Wi-Fi interface up once, not with a subprocess each time
-        static WIFI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let wifi = WIFI.get_or_init(|| self.wifi_ifname()).clone();
+        let wifi = self.wifi_if();
         counters::ipv4_addrs()
             .into_iter()
             .find(|(n, ip, _)| *n == wifi && !ip.is_link_local())
@@ -804,7 +911,7 @@ impl PlatformBackend for MacBackend {
         if !went_down {
             return Err(BackendError::Other(
                 "Saved, but macOS did not restart Internet Sharing, so the hotspot still uses the old settings. Switch \
-                 Internet Sharing off and on once in System Settings › Sharing."
+                 Internet Sharing off and on once from Lanloom's menu."
                     .into(),
             ));
         }
@@ -873,6 +980,24 @@ impl PlatformBackend for MacBackend {
         // Journal first (crash safety, §5.5), then set.
         self.write_state("lid.journal", &format!("cutoff={}", spec.cutoff_percent))?;
         self.run_ok(&["pmset", "-a", "disablesleep", "1"]).map(|_| ())
+    }
+
+    async fn sleep_if_lid_closed(&self) -> Result<bool> {
+        if !self.dynamic_store {
+            return Ok(false);
+        }
+        // powerd re-evaluates the lid once sleep is allowed again; give it a moment
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let closed = oswatch::clamshell_closed() == Some(true);
+        // false with an external display in use (closed-display mode): the Mac is in use, never sleep it then
+        let lid_sleeps = oswatch::clamshell_causes_sleep() == Some(true);
+        let idle = oswatch::user_idle().is_some_and(|d| d >= Duration::from_secs(60));
+        if !(closed && lid_sleeps && idle) {
+            return Ok(false);
+        }
+        tracing::info!("lid is closed and nothing keeps the Mac awake any more: sleeping now");
+        self.run_ok(&["pmset", "sleepnow"])?;
+        Ok(true)
     }
 
     async fn disable_lid_mode(&self) -> Result<()> {
@@ -951,6 +1076,7 @@ mod tests {
 
     fn plan() -> FirewallPlan {
         FirewallPlan {
+            uplink_guard: None,
             lan_ifname: "bridge100".into(),
             dns_redirect: None,
             nat: Some(NatSpec {

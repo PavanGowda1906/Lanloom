@@ -12,6 +12,10 @@ fn main() {
         println!("bridge with an address: {n} {ip}/{p}");
     }
     println!("Internet Sharing ports: {:?}", hotspot::sharing_devices());
+    let carrier = hotspot::service_id("TetherSource", "lo0");
+    let from = hotspot::sharing_primary_service();
+    println!("Internet Sharing shares from: {from:?} (TetherSource is {carrier:?}; {})",
+        if carrier.is_some() && carrier == from { "correct" } else { "WRONG: Lanloom re-points it" });
     use platform::PlatformBackend;
     let b = backend_macos::MacBackend::new("/tmp/lanloom-probe-unused");
     println!("hotspot bridge (as Lanloom picks it): {:?}", b.lan_bridges());
