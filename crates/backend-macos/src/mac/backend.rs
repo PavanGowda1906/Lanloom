@@ -217,7 +217,8 @@ impl MacBackend {
             return None;
         }
         let id = hotspot::service_id(CARRIER_NAME, CARRIER_IF)?;
-        Some(hotspot::sharing_primary_service().as_deref() == Some(id.as_str()))
+        // NAT-PMP back on counts as drift too: re-pointing switches it off again
+        Some(hotspot::sharing_primary_service().as_deref() == Some(id.as_str()) && hotspot::nat_port_map_disabled())
     }
 
     /// Restart Internet Sharing once (it reads its settings when it starts) and wait for the bridge to return.

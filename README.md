@@ -57,7 +57,12 @@ The full design is in [PLAN.md](PLAN.md).
 - A network service named **TetherSource** (on `lo0`): enabled while routing, **disabled (never deleted)** when
   stopped.
 - Internet Sharing's bridge (`bridge100`): wired ports you add in Settings join it while routing.
-- pf: only its own anchor `com.apple/400.lanloom`, with a reference-counted enable. The main ruleset and
+- Internet Sharing's settings (`com.apple.nat`): "Share your connection from" is kept on TetherSource and NAT-PMP
+  (port mapping for hotspot devices) off; both stay that way after Lanloom stops. The menu switches sharing on/off
+  and picks the ports it shares to.
+- pf: only its own anchor `com.apple/400.lanloom`, with a reference-counted enable. Hotspot devices get DHCP, DNS, mDNS and the internet,
+  but no connections to the Mac itself (TCP or UDP, IPv4 or IPv6) unless Settings › Privacy allows it; nothing on
+  the phone's side may open connections to the Mac or reach hotspot devices directly. The main ruleset and
   `/etc/pf.conf` are never edited.
 - IP forwarding (restored on stop), a stay-awake assertion while the hotspot is in use (see above), and `pmset
   disablesleep` only while it keeps running with the lid closed. Released on battery once the hotspot is idle; if the

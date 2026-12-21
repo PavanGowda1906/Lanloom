@@ -274,6 +274,11 @@ pub fn sharing_source_device() -> Option<String> {
         })
 }
 
+/// NAT-PMP (port mapping for hotspot devices) is off (`NAT.NatPortMapDisabled` = 1).
+pub fn nat_port_map_disabled() -> bool {
+    Prefs::open(NAT_PREFS).ok().and_then(|p| p.get_dict("NAT")).and_then(|d| dict_num(&d, "NatPortMapDisabled")) == Some(1)
+}
+
 /// The network service Internet Sharing shares *from* (`NAT.PrimaryService`, a service id).
 pub fn sharing_primary_service() -> Option<String> {
     Prefs::open(NAT_PREFS).ok().and_then(|p| p.get_dict("NAT")).and_then(|d| dict_str(&d, "PrimaryService"))
