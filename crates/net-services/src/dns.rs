@@ -279,7 +279,7 @@ impl Forwarder {
             self.lock().stats.dropped += 1;
             return None;
         };
-        if q.metadata.message_type != MessageType::Query || q.metadata.op_code != OpCode::Query || q.queries.as_slice().len() != 1 {
+        if q.metadata.message_type != MessageType::Query || q.metadata.op_code != OpCode::Query || q.queries.len() != 1 {
             self.lock().stats.dropped += 1;
             return None;
         }
@@ -464,10 +464,10 @@ impl Forwarder {
     }
 
     fn store(&self, key: Key, msg: &Message) {
-        let ttl = if msg.answers.as_slice().is_empty() {
+        let ttl = if msg.answers.is_empty() {
             NEGATIVE_TTL
         } else {
-            msg.answers.as_slice().iter().map(|r| r.ttl).min().unwrap_or(0).min(MAX_TTL)
+            msg.answers.iter().map(|r| r.ttl).min().unwrap_or(0).min(MAX_TTL)
         };
         if ttl == 0 || self.cfg.cache_entries == 0 {
             return;
@@ -804,7 +804,7 @@ mod tests {
     fn a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
         Message::from_vec(resp)
             .unwrap()
-            .answers.as_slice()
+            .answers
             .iter()
             .filter_map(|r| match &r.data {
                 RData::A(a) => Some(a.0),
