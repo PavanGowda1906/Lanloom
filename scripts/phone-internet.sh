@@ -14,7 +14,7 @@ echo "Starting phone internet over USB… (Ctrl+C to stop)"
 # Ctrl+C must reach only the probe: tee/grep ignore SIGINT and drain its last lines when it exits, so its teardown
 # never writes into a dead pipe (2026-12-08 leak). The script's own handler (not an ignore) is reset on exec.
 trap 'true' INT
-"$PROBE" online "${LANLOOM_PHONE_SERIAL:?set LANLOOM_PHONE_SERIAL to the phone's USB serial}" 2>&1 | (trap '' INT; exec tee "$LOG") \
+"$PROBE" online "${LANLOOM_PHONE_SERIAL:?set LANLOOM_PHONE_SERIAL to the USB serial of the phone}" 2>&1 | (trap '' INT; exec tee "$LOG") \
   | (trap '' INT; exec grep --line-buffered -E '>>>|swept|removed|open phone link|needs root|not found|closed|close:')
 trap - INT
 echo

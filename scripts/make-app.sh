@@ -10,7 +10,12 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG="$ROOT/macos/Lanloom"
 B="$PKG/.build"
-swift build -c release --package-path "$PKG" --scratch-path "$B" --cache-path "$B/cache" \
+# Half the cores, at low priority: a Mac without a fan gets too hot to touch from a full-speed build, and it may be
+# sharing the phone's internet meanwhile. CARGO_BUILD_JOBS=N overrides it.
+JOBS="${CARGO_BUILD_JOBS:-$(( ($(sysctl -n hw.ncpu) + 1) / 2 ))}"
+export CARGO_BUILD_JOBS="$JOBS"
+renice -n 10 -p $$ >/dev/null 2>&1 || true
+swift build -j "$JOBS" -c release --package-path "$PKG" --scratch-path "$B" --cache-path "$B/cache" \
   --config-path "$B/config" --security-path "$B/security" -Xswiftc -module-cache-path -Xswiftc "$B/modcache"
 cargo build --release --manifest-path "$ROOT/Cargo.toml" -p lanloomd -p lanloom-dataplane
 # Also keep the phone-link probe current (scripts/phone-internet.sh, and router.sh's leaked-pair sweep use it).
