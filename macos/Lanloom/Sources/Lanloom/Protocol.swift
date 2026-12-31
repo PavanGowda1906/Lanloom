@@ -44,6 +44,8 @@ enum Request {
                 "keep_mac_online": s.keep_mac_online,
                 "auto_lid": s.auto_lid,
                 "idle_sleep_minutes": s.idle_sleep_minutes,
+                "power_cut_backup": s.power_cut_backup,
+                "stop_without_source": s.stop_without_source,
             ] as [String: Any]]
         case .setSharing(let on, let ports): return ["op": "set_sharing", "enabled": on, "ports": ports]
         case .setHotspot(let ssid, let channel, let security, let password):
@@ -96,6 +98,8 @@ struct Fault: Decodable, Hashable {
         case "phone_absent": return "Phone not connected"
         case "phone_tethering_off": return "Turn on USB tethering on the phone"
         case "phone_link_holding": return "Phone link blinking (recovering)"
+        case "phone_no_internet": return "The phone has no internet: check its signal, mobile data and balance"
+        case "phone_link_error": return "Phone link: \(detail ?? "error")"
         case "phone_in_use": return "Quit \(Fault.holderName(detail)): it holds the phone's USB tethering"
         case "carrier_missing": return "TetherSource missing or disabled"
         case "sharing_off": return "Internet Sharing is off"
@@ -112,6 +116,7 @@ struct Fault: Decodable, Hashable {
         case "thermal_revert": return "Lid mode reverted: thermal"
         case "vpn_active": return "A VPN is on: this Mac's own traffic uses it"
         case "no_wifi_uplink": return "Share from Wi-Fi: this Mac is not on a Wi-Fi network"
+        case "no_ethernet_uplink": return "Share from Ethernet: no cable to a router is plugged in"
         case "backend_error": return detail ?? "Internal error"
         default: return detail.map { "\(kind): \($0)" } ?? kind
         }
@@ -150,7 +155,7 @@ struct DeviceView: Decodable, Hashable, Identifiable {
     let custom_name: Bool
     let ip: String?
     let online: Bool
-    let idle_secs: UInt32
+    var idle_secs: UInt32
     let wired: Bool
     let blocked: Bool
     var id: String { mac }
@@ -233,11 +238,13 @@ struct SettingsView: Decodable, Hashable {
     var wired_ports: [WiredPortSetting]
     var local_names: [LocalNameSetting]
     var pause_airdrop: Bool
-    var uplink_source: String // "auto" | "phone" | "wifi"
+    var uplink_source: String // "auto" | "phone" | "wifi" | "ethernet"
     var allow_lan_to_mac: Bool
     var keep_mac_online: Bool = true
     var auto_lid: Bool = true
     var idle_sleep_minutes: Int = 30
+    var power_cut_backup: Bool = false
+    var stop_without_source: Bool = false
 }
 
 extension SettingsView {
@@ -246,7 +253,7 @@ extension SettingsView {
         enum K: String, CodingKey {
             case usb_serial, hold_grace_secs, dns_upstreams, phone_dns_fallback, lid_cutoff_percent, daily_data_warning_mb
             case wired_ports, local_names, pause_airdrop, uplink_source, allow_lan_to_mac
-            case keep_mac_online, auto_lid, idle_sleep_minutes
+            case keep_mac_online, auto_lid, idle_sleep_minutes, power_cut_backup, stop_without_source
         }
         let c = try decoder.container(keyedBy: K.self)
         self.init(
@@ -263,7 +270,9 @@ extension SettingsView {
             allow_lan_to_mac: try c.decodeIfPresent(Bool.self, forKey: .allow_lan_to_mac) ?? false,
             keep_mac_online: try c.decodeIfPresent(Bool.self, forKey: .keep_mac_online) ?? true,
             auto_lid: try c.decodeIfPresent(Bool.self, forKey: .auto_lid) ?? true,
-            idle_sleep_minutes: try c.decodeIfPresent(Int.self, forKey: .idle_sleep_minutes) ?? 30)
+            idle_sleep_minutes: try c.decodeIfPresent(Int.self, forKey: .idle_sleep_minutes) ?? 30,
+            power_cut_backup: try c.decodeIfPresent(Bool.self, forKey: .power_cut_backup) ?? false,
+            stop_without_source: try c.decodeIfPresent(Bool.self, forKey: .stop_without_source) ?? false)
     }
 }
 
@@ -351,16 +360,16 @@ struct Status: Decodable, Hashable {
     let uplink_installed: Bool
     let firewall_applied: Bool
     let dns_running: Bool
-    let seq: UInt64
+    var seq: UInt64
     // Added fields: optional so an older broker still decodes.
     let power: PowerView?
     let lan: LanView?
     let vpn_active: Bool?
     let dataplane_restarts: UInt32?
-    let devices: [DeviceView]?
+    var devices: [DeviceView]?
     let hotspot: HotspotView?
-    let traffic: TrafficView?
-    let notices: [Notice]?
+    var traffic: TrafficView?
+    var notices: [Notice]?
     let engine_placement: String?
     let settings: SettingsView?
     let phones: [UsbPhone]?
@@ -372,6 +381,10 @@ struct Status: Decodable, Hashable {
     let sharing_on: Bool?
     let sharing_applying: Bool?
     let sharing_error: String?
+    /// Power-cut backup: "off" | "not_ready" | "ready" | "waiting_for_phone" | "sharing"
+    let backup: String?
+    /// Routing is on, and the hotspot waits for a phone or a cable.
+    let waiting_for_source: Bool?
 
     var title: String {
         switch state?.state ?? "off" {
@@ -380,6 +393,68 @@ struct Status: Decodable, Hashable {
         case "degraded": return "Degraded"
         case "stopping": return "Stopping…"
         default: return "Off"
+        }
+    }
+}
+
+extension Status {
+    /// Everything the menu and the windows show, as exactly as they show it. Two updates with the same `Shown` look the same.
+    struct Shown: Hashable {
+        let rest: Status
+        let numbers: [String]
+    }
+
+    var shown: Shown {
+        var rest = self
+        rest.seq = 0
+        rest.notices = nil
+        rest.traffic = nil
+        rest.devices = devices?.map { d in
+            var d = d
+            d.idle_secs = d.online ? d.idle_secs / 60 : 0
+            return d
+        }
+        let numbers = traffic.map { t in
+            [t.mobile_down_bps, t.mobile_up_bps, t.hotspot_down_bps, t.hotspot_up_bps].map(Fmt.rate)
+                + ([t.today_mobile_bytes, t.today_hotspot_bytes, t.month_mobile_bytes] + t.days.flatMap { [$0.mobile_bytes, $0.hotspot_bytes] }).map(Fmt.bytes)
+                + t.days.map(\.date)
+        }
+        return Shown(rest: rest, numbers: numbers ?? [])
+    }
+}
+
+/// Which updates are worth a redraw. While a phone is connected the service sends one every 2 s, and each redraw rebuilds
+/// the whole menu (~30 ms of CPU, measured), nearly always with nobody looking.
+struct RedrawGate {
+    /// Speeds and amounts alone, with no window open: this often at most.
+    static let numbersEvery: TimeInterval = 10
+
+    enum Verdict: Equatable {
+        case now
+        /// Only numbers changed: in this many seconds, unless something newer comes first.
+        case later(TimeInterval)
+        case nothing
+    }
+
+    private var drawn: (shown: Status.Shown, traffic: TrafficView?, at: TimeInterval)?
+
+    mutating func judge(_ s: Status, at now: TimeInterval, windowOpen: Bool) -> Verdict {
+        let shown = s.shown
+        if let d = drawn {
+            if shown == d.shown { return .nothing }
+            let wait = d.at + Self.numbersEvery - now
+            if shown.rest == d.shown.rest, !windowOpen, wait > 0, !Self.jumped(d.traffic, s.traffic) { return .later(wait) }
+        }
+        drawn = (shown, s.traffic, now)
+        return .now
+    }
+
+    /// A download started or ended: the menu says so at once.
+    private static func jumped(_ a: TrafficView?, _ b: TrafficView?) -> Bool {
+        guard let a, let b else { return true }
+        return [(a.mobile_down_bps, b.mobile_down_bps), (a.mobile_up_bps, b.mobile_up_bps),
+                (a.hotspot_down_bps, b.hotspot_down_bps), (a.hotspot_up_bps, b.hotspot_up_bps)].contains { x, y in
+            max(x, y) >= 1_000_000 && max(x, y) / 2 >= min(x, y)
         }
     }
 }

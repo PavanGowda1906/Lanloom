@@ -158,6 +158,12 @@ pub struct Status {
     /// Recent notifications (the app shows the ones it has not shown yet).
     #[serde(default)]
     pub notices: Vec<crate::notify::Notice>,
+    /// Power-cut backup (Settings): watching, waiting for the phone, sharing. While it shares, `enabled` reads true.
+    #[serde(default)]
+    pub backup: crate::backup::BackupView,
+    /// Routing is on, and the hotspot waits for a phone or a cable (setting `stop_without_source`).
+    #[serde(default)]
+    pub waiting_for_source: bool,
 }
 
 impl Status {

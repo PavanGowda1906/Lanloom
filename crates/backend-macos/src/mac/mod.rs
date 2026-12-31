@@ -16,6 +16,8 @@ pub mod power;
 #[cfg(target_os = "macos")]
 pub mod presence;
 #[cfg(target_os = "macos")]
+pub mod reach;
+#[cfg(target_os = "macos")]
 pub mod sc;
 #[cfg(target_os = "macos")]
 pub mod watch;

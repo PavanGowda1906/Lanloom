@@ -93,6 +93,26 @@ pub fn primary() -> Option<(String, String)> {
     Some((get("PrimaryService")?, get("PrimaryInterface")?))
 }
 
+/// Every connected network service with a router: (interface, router). Without our own uplink service.
+pub fn routers() -> Vec<(String, std::net::Ipv4Addr)> {
+    let Some(st) = store() else { return Vec::new() };
+    let Some(keys) = st.get_keys("State:/Network/Service/[^/]+/IPv4") else { return Vec::new() };
+    keys.iter()
+        .map(|k| k.to_string())
+        .filter(|k| k != IPV4)
+        .filter_map(|k| {
+            let d = st.get(k.as_str())?.downcast_into::<CFDictionary>()?;
+            let get = |k: &str| -> Option<String> {
+                let key = CFString::new(k);
+                let p = d.find(key.as_concrete_TypeRef().cast())?;
+                // SAFETY: a value of a live dictionary (get rule); its type is checked by the downcast.
+                unsafe { CFType::wrap_under_get_rule(*p) }.downcast::<CFString>().map(|s| s.to_string())
+            };
+            Some((get("InterfaceName")?, get("Router")?.parse().ok()?))
+        })
+        .collect()
+}
+
 /// A full-tunnel VPN owns the primary route (T-R11) — not us.
 pub fn vpn_primary(service: &str, iface: &str) -> bool {
     service != SERVICE_ID && ["utun", "ipsec", "ppp", "tun"].iter().any(|p| iface.starts_with(p))

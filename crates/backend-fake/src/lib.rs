@@ -10,6 +10,10 @@ use tokio::sync::{mpsc, watch};
 pub struct FakeKnobs {
     pub firewall_hooks_missing: bool,
     pub firewall_intact: bool,
+    /// Loading the rules fails (the old ones stay in place and look intact).
+    pub fail_apply_firewall: bool,
+    /// TetherSource was deleted (ensure_carrier creates it again).
+    pub carrier_deleted: bool,
     pub vpn_active: bool,
     pub lan_faults: Vec<LanFault>,
     pub carrier_recreated: bool,
@@ -34,8 +38,16 @@ pub struct FakeKnobs {
     pub lan_bridges: Option<Vec<(String, Ipv4Addr, u8)>>,
     /// The Mac's Wi-Fi as a client (it joined a network).
     pub wifi: Option<platform::WifiUplink>,
+    /// Wired ports with a router behind them.
+    pub ethernet: Vec<platform::EthernetUplink>,
+    /// The Mac's wired ports, for the settings.
+    pub ethernet_ports: Vec<platform::EthernetPort>,
+    /// Bridges of virtual machines.
+    pub foreign_bridges: Vec<String>,
     /// Ports Internet Sharing can share to (None = Wi-Fi en0 + wired en11, Wi-Fi selected).
     pub sharing_ports: Option<Vec<platform::SharingPort>>,
+    /// Internet Sharing does not come up after a change of its ports.
+    pub sharing_never_back: bool,
     /// The AirDrop radio: None = no such radio; Some(up).
     pub airdrop: Option<bool>,
     /// pause_airdrop fails (the radio stays as it is).
@@ -44,20 +56,63 @@ pub struct FakeKnobs {
     pub usb_phones: Option<Vec<platform::UsbPhone>>,
     /// ARP probe answers (None = probing unavailable).
     pub probe_answers: Option<Vec<[u8; 6]>>,
+    /// The internet answers through the phone (None = cannot be tried).
+    pub internet: Option<bool>,
+    /// Interface numbers (name → number; not in it: no such interface).
+    pub if_index: std::collections::HashMap<String, u32>,
     /// Interface byte counters (name → (in, out)).
     pub counters: std::collections::HashMap<String, (u64, u64)>,
     /// Internet Sharing hotspot settings (None = not available).
     pub hotspot: Option<platform::HotspotSettings>,
 }
 
+/// Random trouble, for simulations: calls that take long, fail, or do their work and report a failure all the same (a
+/// command that timed out after it had taken effect).
+#[derive(Debug, Default, Clone)]
+pub struct Trouble {
+    pub seed: u64,
+    /// Of 1000 calls, so many fail.
+    pub fail_per_mille: u64,
+    /// A call takes up to this long.
+    pub slow_ms: u64,
+    /// Every call whose name starts like this fails: before its work (false) or after it (true).
+    pub always: Option<(&'static str, bool)>,
+}
+
+impl Trouble {
+    fn next(&mut self, below: u64) -> u64 {
+        // splitmix64
+        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % below.max(1)
+    }
+}
+
+/// A call that did its work and may still have to report a failure.
+struct Entered(Option<BackendError>);
+impl Entered {
+    fn done(self) -> Result<()> {
+        self.0.map_or(Ok(()), Err)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FakeState {
+    pub trouble: Trouble,
     pub calls: Vec<String>,
     pub knobs: FakeKnobs,
     pub uplinks: Vec<UplinkSpec>,
     pub firewall: Option<FirewallPlan>,
+    /// The number of the interface the hotspot's traffic goes out of, when the rules were loaded.
+    pub firewall_index: Option<u32>,
     pub carrier_enabled: bool,
     pub forwarding: bool,
+    /// The wired port taken into the hotspot's network.
+    pub wired: bool,
+    /// The ports joined to the hotspot's network, and the bridge they were joined to.
+    pub bridged: Vec<(String, String)>,
     pub lid_mode: bool,
     pub awake: Vec<AwakeToken>,
     pub phone_open: bool,
@@ -110,12 +165,45 @@ impl FakeBackend {
         self.phone_tx.send_replace(s);
     }
 
+    pub fn phone_state(&self) -> watch::Receiver<PhoneLinkState> {
+        self.phone_tx.subscribe()
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.lock().calls.clone()
     }
 
     fn rec(&self, c: impl Into<String>) {
         self.lock().calls.push(c.into());
+    }
+
+    fn roll(&self, call: &str) -> Result<Entered> {
+        let t = &mut self.lock().trouble;
+        if let Some((name, late)) = t.always
+            && call.starts_with(name)
+        {
+            let e = BackendError::Other(format!("simulated failure of {call}"));
+            return if late { Ok(Entered(Some(e))) } else { Err(e) };
+        }
+        if t.fail_per_mille == 0 || t.next(1000) >= t.fail_per_mille {
+            return Ok(Entered(None));
+        }
+        let e = BackendError::Other(format!("simulated failure of {call}"));
+        if t.next(3) == 0 { Ok(Entered(Some(e))) } else { Err(e) }
+    }
+
+    /// Record a call; with `Trouble`, take a while and maybe fail (before or after the work).
+    async fn enter(&self, call: impl Into<String>) -> Result<Entered> {
+        let call = call.into();
+        self.rec(call.clone());
+        let ms = {
+            let t = &mut self.lock().trouble;
+            if t.slow_ms == 0 { 0 } else { t.next(t.slow_ms) }
+        };
+        if ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        self.roll(&call)
     }
 
     fn token(&self) -> u64 {
@@ -192,6 +280,11 @@ impl PlatformBackend for FakeBackend {
         })
     }
 
+    fn internet_reachable(&self, _ifname: &str, servers: &[Ipv4Addr]) -> Option<bool> {
+        assert!(!servers.is_empty());
+        self.lock().knobs.internet
+    }
+
     fn probe_lan(&self, _bridge: &str, _src: Ipv4Addr, _targets: &[(Ipv4Addr, [u8; 6])]) -> Option<Vec<[u8; 6]>> {
         self.lock().knobs.probe_answers.clone()
     }
@@ -217,13 +310,13 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn set_ip_forwarding(&self, on: bool) -> Result<()> {
-        self.rec(format!("set_ip_forwarding({on})"));
+        let entered = self.enter(format!("set_ip_forwarding({on})")).await?;
         self.lock().forwarding = on;
-        Ok(())
+        entered.done()
     }
 
     async fn open_phone_link(&self, spec: &PhoneLinkSpec) -> Result<FakeLink> {
-        self.rec(format!("open_phone_link({})", spec.usb_serial));
+        self.enter(format!("open_phone_link({})", spec.usb_serial)).await?.done()?;
         if self.lock().knobs.fail_open_phone_link {
             return Err(BackendError::NotFound("phone".into()));
         }
@@ -232,25 +325,25 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn close_phone_link(&self, _link: FakeLink) -> Result<()> {
-        self.rec("close_phone_link");
+        let entered = self.enter("close_phone_link").await?;
         self.lock().phone_open = false;
-        Ok(())
+        entered.done()
     }
 
     async fn install_uplink(&self, spec: &UplinkSpec) -> Result<UplinkToken> {
-        self.rec(format!("install_uplink({} via {})", spec.ifname, spec.gateway));
+        let entered = self.enter(format!("install_uplink({} via {})", spec.ifname, spec.gateway)).await?;
         let t = self.token();
         // Contract: installing again replaces (macOS re-sets the same dynamic-store keys).
         let mut st = self.lock();
         st.uplinks.retain(|u| u.ifname != spec.ifname);
         st.uplinks.push(spec.clone());
-        Ok(UplinkToken(t))
+        entered.done().map(|()| UplinkToken(t))
     }
 
     async fn remove_uplink(&self, _token: UplinkToken) -> Result<()> {
-        self.rec("remove_uplink");
+        let entered = self.enter("remove_uplink").await?;
         self.lock().uplinks.clear();
-        Ok(())
+        entered.done()
     }
 
     async fn vpn_primary_active(&self) -> Result<bool> {
@@ -268,11 +361,18 @@ impl PlatformBackend for FakeBackend {
         Ok(LanStatus {
             bridge_present: up,
             bridge_addrs: if up { vec![spec.primary_cidr] } else { Vec::new() },
-            members: if up { spec.wired_members.iter().map(|m| m.ifname.clone()).collect() } else { Vec::new() },
+            members: if up {
+                let joined = s.bridged.iter().map(|(p, _)| p).filter(|p| !spec.wired_members.iter().any(|m| m.ifname == **p));
+                spec.wired_members.iter().map(|m| &m.ifname).chain(joined).cloned().collect()
+            } else {
+                Vec::new()
+            },
             ap_active: up,
             absent_members: Vec::new(),
             clients: s.knobs.clients.clone(),
-            upstream_carrier: if !s.carrier_enabled {
+            upstream_carrier: if s.knobs.carrier_deleted {
+                CarrierHealth::Missing
+            } else if !s.carrier_enabled {
                 CarrierHealth::Disabled
             } else if s.knobs.sharing_not_primary {
                 CarrierHealth::NotPrimaryForSharing
@@ -284,7 +384,7 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn repair_lan(&self, _spec: &LanSpec, action: RepairAction) -> Result<()> {
-        self.rec(format!("repair_lan({action:?})"));
+        let entered = self.enter(format!("repair_lan({action:?})")).await?;
         let mut s = self.lock();
         if let RepairAction::ReAddMember(m) = &action {
             s.knobs.lan_faults.retain(|f| f != &LanFault::MemberMissing(m.clone()));
@@ -293,22 +393,23 @@ impl PlatformBackend for FakeBackend {
             s.knobs.no_bridge = false;
             s.knobs.sharing_stalled = false;
         }
-        Ok(())
+        entered.done()
     }
 
     async fn ensure_carrier(&self, spec: &CarrierSpec) -> Result<CarrierToken> {
-        self.rec(format!("ensure_carrier({})", spec.service_name));
+        let entered = self.enter(format!("ensure_carrier({})", spec.service_name)).await?;
         let mut s = self.lock();
         s.carrier_enabled = !s.knobs.carrier_stuck_disabled;
         s.knobs.sharing_not_primary = false;
+        s.knobs.carrier_deleted = false;
         let outcome = if s.knobs.carrier_recreated { CarrierOutcome::Recreated } else { CarrierOutcome::Enabled };
-        Ok(CarrierToken { service_id: "FAKE-UUID".into(), outcome })
+        entered.done().map(|()| CarrierToken { service_id: "FAKE-UUID".into(), outcome })
     }
 
     async fn disable_carrier(&self, spec: &CarrierSpec) -> Result<()> {
-        self.rec(format!("disable_carrier({})", spec.service_name));
+        let entered = self.enter(format!("disable_carrier({})", spec.service_name)).await?;
         self.lock().carrier_enabled = false;
-        Ok(())
+        entered.done()
     }
 
     async fn delete_carrier(&self, _spec: &CarrierSpec) -> Result<()> {
@@ -316,28 +417,45 @@ impl PlatformBackend for FakeBackend {
         Ok(())
     }
 
-    async fn attach_wired(&self, _spec: &LanSpec) -> Result<()> {
-        self.rec("attach_wired");
+    async fn attach_wired(&self, spec: &LanSpec) -> Result<()> {
+        let entered = self.enter("attach_wired").await?;
         if self.lock().knobs.no_bridge {
             return Err(BackendError::NotFound("bridge100 (Internet Sharing not running)".into()));
         }
-        Ok(())
+        let mut s = self.lock();
+        s.wired = true;
+        for m in &spec.wired_members {
+            let joined = (m.ifname.clone(), spec.bridge_ifname.clone());
+            if !s.bridged.contains(&joined) {
+                s.bridged.push(joined);
+            }
+        }
+        drop(s);
+        entered.done()
     }
 
-    async fn restore_wired_standalone(&self, _spec: &LanSpec) -> Result<()> {
-        self.rec("restore_wired_standalone");
-        Ok(())
+    async fn restore_wired_standalone(&self, spec: &LanSpec) -> Result<()> {
+        let entered = self.enter("restore_wired_standalone").await?;
+        let mut s = self.lock();
+        s.bridged.retain(|(p, _)| !spec.wired_members.iter().any(|m| m.ifname == *p));
+        s.wired = !s.bridged.is_empty();
+        drop(s);
+        entered.done()
     }
 
     async fn apply_firewall(&self, plan: &FirewallPlan) -> Result<()> {
-        self.rec("apply_firewall");
+        let entered = self.enter("apply_firewall").await?;
         let mut s = self.lock();
         if s.knobs.firewall_hooks_missing {
             return Err(BackendError::FirewallHooksMissing);
         }
+        if s.knobs.fail_apply_firewall {
+            return Err(BackendError::Other("loading the firewall rules: pfctl → 1: busy".into()));
+        }
         s.firewall = Some(plan.clone());
+        s.firewall_index = plan.nat.as_ref().and_then(|n| s.knobs.if_index.get(&n.ext_ifname).copied());
         s.knobs.firewall_intact = true;
-        Ok(())
+        entered.done()
     }
 
     async fn firewall_intact(&self) -> Result<bool> {
@@ -346,19 +464,20 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn clear_firewall(&self) -> Result<()> {
-        self.rec("clear_firewall");
+        let entered = self.enter("clear_firewall").await?;
         self.lock().firewall = None;
-        Ok(())
+        entered.done()
     }
 
     async fn restore_stock_firewall(&self) -> Result<()> {
-        self.rec("restore_stock_firewall");
+        let entered = self.enter("restore_stock_firewall").await?;
         self.lock().knobs.firewall_hooks_missing = false;
-        Ok(())
+        entered.done()
     }
 
     fn hold_awake(&self, _reason: &str) -> Result<AwakeToken> {
         self.rec("hold_awake");
+        self.roll("hold_awake")?.done()?;
         let t = AwakeToken(self.token());
         self.lock().awake.push(t);
         Ok(t)
@@ -366,6 +485,7 @@ impl PlatformBackend for FakeBackend {
 
     fn release_awake(&self, token: AwakeToken) -> Result<()> {
         self.rec("release_awake");
+        self.roll("release_awake")?.done()?;
         self.lock().awake.retain(|t| *t != token);
         Ok(())
     }
@@ -384,6 +504,21 @@ impl PlatformBackend for FakeBackend {
         self.lock().knobs.wifi.clone()
     }
 
+    fn ethernet_ports(&self) -> Vec<platform::EthernetPort> {
+        self.lock().knobs.ethernet_ports.clone()
+    }
+
+    fn ethernet_uplinks(&self) -> Vec<platform::EthernetUplink> {
+        self.lock().knobs.ethernet.clone()
+    }
+
+    fn interface_index(&self, ifname: &str) -> Option<u32> {
+        self.lock().knobs.if_index.get(ifname).copied()
+    }
+    fn foreign_bridge(&self, name: &str) -> bool {
+        self.lock().knobs.foreign_bridges.iter().any(|b| b == name)
+    }
+
     fn sharing_ports(&self) -> Vec<platform::SharingPort> {
         let k = &self.lock().knobs;
         k.sharing_ports.clone().unwrap_or_else(|| {
@@ -399,15 +534,16 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn set_internet_sharing(&self, on: bool, ports: &[String]) -> Result<HotspotApplied> {
-        self.rec(format!("set_internet_sharing({on}, {})", ports.join(",")));
+        let entered = self.enter(format!("set_internet_sharing({on}, {})", ports.join(","))).await?;
         let mut cur = self.sharing_ports();
         let mut s = self.lock();
         for p in &mut cur {
             p.shared = on && ports.contains(&p.ifname);
         }
         s.knobs.sharing_ports = Some(cur);
-        s.knobs.no_bridge = !on;
-        Ok(HotspotApplied { restarted: on, back_up: on })
+        let back_up = on && !s.knobs.sharing_never_back;
+        s.knobs.no_bridge = !back_up;
+        entered.done().map(|()| HotspotApplied { restarted: on, back_up })
     }
 
     fn airdrop_radio_up(&self) -> Option<bool> {
@@ -436,15 +572,15 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn enable_lid_mode(&self, _spec: &LidModeSpec) -> Result<()> {
-        self.rec("enable_lid_mode");
+        let entered = self.enter("enable_lid_mode").await?;
         self.lock().lid_mode = true;
-        Ok(())
+        entered.done()
     }
 
     async fn disable_lid_mode(&self) -> Result<()> {
-        self.rec("disable_lid_mode");
+        let entered = self.enter("disable_lid_mode").await?;
         self.lock().lid_mode = false;
-        Ok(())
+        entered.done()
     }
 
     async fn sleep_if_lid_closed(&self) -> Result<bool> {
@@ -453,7 +589,14 @@ impl PlatformBackend for FakeBackend {
     }
 
     async fn recover_from_crash(&self, resume: bool) -> Result<RecoveryReport> {
-        self.rec(if resume { "recover_from_crash(resume)" } else { "recover_from_crash" });
-        Ok(RecoveryReport::default())
+        let entered = self.enter(if resume { "recover_from_crash(resume)" } else { "recover_from_crash" }).await?;
+        let mut s = self.lock();
+        (s.lid_mode, s.firewall, s.phone_open, s.forwarding) = (false, None, false, false);
+        s.uplinks.clear();
+        if !resume {
+            s.carrier_enabled = false;
+        }
+        drop(s);
+        entered.done().map(|()| RecoveryReport::default())
     }
 }

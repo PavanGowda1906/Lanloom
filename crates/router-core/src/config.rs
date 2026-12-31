@@ -62,6 +62,8 @@ pub struct PhoneConfig {
     pub uplink_source: UplinkSource,
     /// Keep this Mac online through the phone while Routing (sharing) is off.
     pub keep_mac_online: bool,
+    /// With Routing on, run the hotspot only while a phone or a cable brings internet (see `follow`).
+    pub stop_without_source: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -71,6 +73,8 @@ pub enum UplinkSource {
     Auto,
     Phone,
     Wifi,
+    /// A cable to a router.
+    Ethernet,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +151,8 @@ pub struct PowerConfig {
     /// On battery: let the Mac sleep after this long without a device on the hotspot (0 = never). On power there
     /// is no limit.
     pub idle_sleep_minutes: u32,
+    /// Start sharing the phone's internet by itself in a power cut (see `backup.rs`).
+    pub power_cut_backup: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +179,7 @@ impl Default for PhoneConfig {
             never_use: Vec::new(),
             uplink_source: UplinkSource::Auto,
             keep_mac_online: true,
+            stop_without_source: false,
         }
     }
 }
@@ -211,7 +218,7 @@ impl Default for CarrierConfig {
 }
 impl Default for PowerConfig {
     fn default() -> Self {
-        Self { lid_cutoff_percent: 20, auto_lid: true, idle_sleep_minutes: 30 }
+        Self { lid_cutoff_percent: 20, auto_lid: true, idle_sleep_minutes: 30, power_cut_backup: false }
     }
 }
 impl Default for IpcConfig {

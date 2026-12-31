@@ -55,6 +55,8 @@ pub struct DhcpClient {
     seed: u32,
     st: St,
     lease: Option<Lease>,
+    /// Refusals (NAK) in a row, without an address in between.
+    refused: u32,
 }
 
 fn backoff(tries: u32) -> Duration {
@@ -64,7 +66,7 @@ fn backoff(tries: u32) -> Duration {
 impl DhcpClient {
     pub fn new(mac: Mac) -> Self {
         let seed = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x5bd1_e995;
-        Self { mac, xid: 0, seed, st: St::Idle, lease: None }
+        Self { mac, xid: 0, seed, st: St::Idle, lease: None, refused: 0 }
     }
 
     pub fn lease(&self) -> Option<&Lease> {
@@ -120,6 +122,7 @@ impl DhcpClient {
                 Some(l) => {
                     self.lease = Some(l.clone());
                     self.st = St::Bound;
+                    self.refused = 0;
                     Out { frames: vec![], event: Some(DhcpEvent::Bound(l)) }
                 }
                 None => Out::default(),
@@ -129,7 +132,17 @@ impl DhcpClient {
                 Some(DhcpType::Nak),
             ) => {
                 let had = self.lease.take().is_some();
-                let mut out = self.discover(now);
+                self.refused = self.refused.saturating_add(1);
+                let mut out = if self.refused <= 2 {
+                    self.discover(now)
+                } else {
+                    // A phone that offers addresses and refuses them again: asking at once would go round as fast as USB
+                    // can carry it. Ask again after 2, 4, 8 … s.
+                    self.new_xid();
+                    let tries = self.refused - 2;
+                    self.st = St::Selecting { tries, next: now + backoff(tries) };
+                    Out::default()
+                };
                 out.event = had.then_some(DhcpEvent::Lost);
                 out
             }

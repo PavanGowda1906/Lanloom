@@ -43,12 +43,7 @@ impl Usage {
 
     /// Atomic write (temp + rename).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
+        crate::files::save(path, &serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 
     fn prune(&mut self) {

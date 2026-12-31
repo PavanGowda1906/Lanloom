@@ -10,6 +10,8 @@ use backend_fake::FakeBackend;
 use lanloomd::auth::UidAuthorizer;
 use lanloomd::core::{Core, CoreMsg};
 use lanloomd::server::{ServerCtx, serve};
+use platform::{PlatformEvent, PowerEvent};
+use router_core::backup::BackupView;
 use router_core::config::Config;
 use router_core::faults::RouterState;
 use router_core::ipc::{Decoder, ErrorCode, Request, Response, Status, encode};
@@ -27,6 +29,89 @@ impl DataPlane for Dp {
     fn stop(&mut self) {}
 }
 
+/// A data plane that can be killed from outside.
+#[derive(Clone, Default)]
+struct MortalDp(Arc<std::sync::Mutex<(bool, u32)>>); // (running, starts)
+impl DataPlane for MortalDp {
+    fn ensure(&mut self, _fds: &mut LinkFds<'_>) -> DpOutcome {
+        let mut g = self.0.lock().unwrap();
+        if !g.0 {
+            *g = (true, g.1 + 1);
+        }
+        DpOutcome { running: true, dns_port: Some(53), error: None }
+    }
+    fn stop(&mut self) {
+        self.0.lock().unwrap().0 = false;
+    }
+    fn alive(&mut self) -> bool {
+        self.0.lock().unwrap().0
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_dns_process_is_replaced_within_seconds_and_a_crash_loop_is_paced() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let b = FakeBackend::new();
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    let mut cfg = Config::default();
+    cfg.ipc.state_dir = dir.to_string_lossy().into();
+    let dp = MortalDp::default();
+    let (events, _) = broadcast::channel(8);
+    let core = Core::new(Arc::new(b.clone()), dp.clone(), cfg, Box::new(PowerFacts::default), events);
+    let (_tx, rx) = mpsc::channel(8);
+    let (_ptx, prx) = mpsc::channel(1);
+    let (_sd, sd_rx) = watch::channel(false);
+    let task = tokio::spawn(core.run(rx, prx, sd_rx));
+    tokio::time::sleep(Duration::from_secs(61)).await; // just after a safety pass: the next one is 60 s away
+    assert_eq!(*dp.0.lock().unwrap(), (true, 1));
+    dp.0.lock().unwrap().0 = false;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(*dp.0.lock().unwrap(), (true, 2), "not only at the next safety pass");
+    for _ in 0..60 {
+        dp.0.lock().unwrap().0 = false; // dies again and again
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let starts = dp.0.lock().unwrap().1;
+    assert!((4..12).contains(&starts), "backed off, not restarted every 2 s: {starts}");
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_without_internet_is_shown_and_nothing_else_changes() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let b = FakeBackend::new();
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    b.lock().knobs.internet = Some(true);
+    let core = core_with(&b, &dir);
+    let (tx, rx) = mpsc::channel(8);
+    let (_ptx, prx) = mpsc::channel(1);
+    let (_sd, sd_rx) = watch::channel(false);
+    let task = tokio::spawn(core.run(rx, prx, sd_rx));
+    let status = async || {
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        tx.send(CoreMsg::Request { conn: 1, req: Request::GetStatus, reply: rtx }).await.unwrap();
+        let Response::Status(s) = rrx.await.unwrap() else { panic!() };
+        s
+    };
+    let offline = |s: &Status| s.faults.iter().any(|f| matches!(f, router_core::faults::Fault::PhoneNoInternet));
+    tokio::time::sleep(Duration::from_secs(130)).await;
+    assert!(!offline(&status().await));
+    b.lock().knobs.internet = Some(false);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let s = status().await;
+    assert!(offline(&s));
+    assert_eq!(s.state, Some(RouterState::Running), "shown, not a state of its own");
+    assert_eq!(s.notices.iter().filter(|n| n.title == "The phone has no internet").count(), 1);
+    assert!(b.lock().uplinks.len() == 1 && b.lock().carrier_enabled);
+    assert!(!b.calls().iter().any(|c| c == "remove_uplink" || c.starts_with("close_phone_link")));
+    b.lock().knobs.internet = Some(true);
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(!offline(&status().await), "noticed soon, not after a minute");
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn uid() -> u32 {
     // SAFETY: no preconditions.
     unsafe { libc::getuid() }
@@ -38,6 +123,28 @@ struct Env {
     status: String,
     backend: FakeBackend,
     _sd: watch::Sender<bool>,
+}
+
+/// Nobody left who could ask it to stop (no signal handler): the broker goes on working and does not spin. (With a
+/// spinning loop the paused clock never moves and this test hangs.)
+#[tokio::test(start_paused = true)]
+async fn the_broker_goes_on_without_a_stop_signal() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::default();
+    cfg.ipc.state_dir = dir.to_string_lossy().into();
+    let b = FakeBackend::new();
+    b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+    let (events, _) = broadcast::channel(8);
+    let (_tx, rx) = mpsc::channel(8);
+    let (_ptx, prx) = mpsc::channel(1);
+    let (sd, sd_rx) = watch::channel(false);
+    let task = tokio::spawn(Core::new(Arc::new(b.clone()), Dp, cfg, Box::new(PowerFacts::default), events).run(rx, prx, sd_rx));
+    drop(sd);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(!task.is_finished() && b.lock().firewall.is_some(), "still routing");
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn start(allowed_uid: u32) -> Env {
@@ -266,7 +373,7 @@ fn core_with(b: &FakeBackend, dir: &std::path::Path) -> Core<FakeBackend, Dp> {
 
 #[tokio::test(start_paused = true)]
 async fn heartbeats_do_not_reconcile_and_sleep_is_acked_at_once() {
-    use platform::{PlatformEvent, PowerEvent, SleepAckToken};
+    use platform::SleepAckToken;
     let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
     let b = FakeBackend::new();
     b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
@@ -635,25 +742,36 @@ async fn probe(core: &mut Core<FakeBackend, Dp>, b: &FakeBackend, answers: Vec<[
 }
 
 #[tokio::test(start_paused = true)]
-async fn existing_installs_keep_their_setup_new_installs_start_generic() {
-    // existing install: it has run before (devices.json) but never saved settings
-    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("devices.json"), "{}").unwrap();
+async fn nobody_starts_with_ports_or_names_they_never_set() {
     let b = FakeBackend::new();
-    let core = core_with(&b, &dir);
-    let s = core.status().settings.unwrap();
-    assert_eq!(s.wired_ports.len(), 1);
-    assert_eq!(s.wired_ports[0].ifname, "en11");
-    assert_eq!(s.local_names[0].name, "deb");
-    assert!(dir.join("settings.json").exists(), "migrated once, then it is just settings");
-    let _ = std::fs::remove_dir_all(&dir);
-    // fresh install
+    // a new install, and one that has seen devices but whose user never saved a setting
+    for seen_devices in [false, true] {
+        let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if seen_devices {
+            std::fs::write(dir.join("devices.json"), "{}").unwrap();
+        }
+        let s = core_with(&b, &dir).status().settings.unwrap();
+        assert!(s.wired_ports.is_empty() && s.local_names.is_empty(), "devices seen: {seen_devices}");
+        assert_eq!(s.usb_serial, "", "automatic phone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A full disk: switching Routing off works, and the user is told that it will not last.
+#[tokio::test(start_paused = true)]
+async fn a_routing_switch_that_cannot_be_saved_applies_and_says_so() {
     let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
-    let core = core_with(&b, &dir);
-    let s = core.status().settings.unwrap();
-    assert!(s.wired_ports.is_empty() && s.local_names.is_empty());
-    assert_eq!(s.usb_serial, "", "automatic phone");
+    std::fs::create_dir_all(dir.join("enabled/in-the-way")).unwrap(); // the file cannot be replaced
+    let b = FakeBackend::new();
+    let mut core = core_with(&b, &dir);
+    for enabled in [true, false] {
+        match core.handle(1, Request::SetEnabled { enabled }).await {
+            Response::Error { message, .. } => assert!(message.contains("could not be saved"), "{message}"),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(core.status().enabled, enabled);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -663,7 +781,6 @@ async fn existing_installs_keep_their_setup_new_installs_start_generic() {
 async fn full_status_json_for_the_app() {
     let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("devices.json"), "{}").unwrap(); // migrated settings: wired port + local name
     let b = FakeBackend::new();
     b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
     b.lock().knobs.clients = vec![platform::LanClient { mac: [2, 0, 0, 0, 0, 1], via: "ap1".into(), idle_secs: 3 }];
@@ -754,6 +871,27 @@ async fn a_device_leaving_between_passes_goes_offline_from_probe_rounds_alone() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 26 December: the app went on listing a phone that had been unplugged, and showed one plugged in again half a minute late.
+#[tokio::test(start_paused = true)]
+async fn the_list_of_phones_follows_the_cable_within_seconds() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let b = FakeBackend::new();
+    b.lock().knobs.usb_phones = Some(vec![]);
+    let mut core = core_with(&b, &dir);
+    core.safety_tick().await;
+    let listed = |c: &Core<FakeBackend, Dp>| c.status().phones.len();
+    let phone = platform::UsbPhone { serial: "FAKEPHONE1".into(), name: "Fake".into(), tethering: false };
+    for there in [true, false] {
+        b.lock().knobs.usb_phones = Some(if there { vec![phone.clone()] } else { vec![] });
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            core.meter_tick();
+        }
+        assert_eq!(listed(&core), usize::from(there), "6 s after the cable moved");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn internet_sharing_switch_validates_ports_and_reports_them() {
     let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
@@ -789,6 +927,35 @@ async fn internet_sharing_switch_validates_ports_and_reports_them() {
     assert_eq!(code(&r), None);
     core.finish_sharing().await;
     assert_eq!(core.status().sharing_on, Some(false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every port is offered, so the ones that would harm the network are refused when ticked; an unplugged one may be ticked.
+#[tokio::test]
+async fn any_port_can_be_ticked_but_not_one_the_internet_comes_from() {
+    let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+    let b = FakeBackend::new();
+    let port = |ifname: &str, name: &str, present: bool| platform::SharingPort { ifname: ifname.into(), name: name.into(), wifi: false, present, shared: false };
+    b.lock().knobs.sharing_ports = Some(vec![port("en13", "UNO Q", true), port("en9", "V2437", true), port("en10", "SZNX LAN 100M", false)]);
+    // the phone tethers on en9
+    b.lock().knobs.ethernet = vec![platform::EthernetUplink { ifname: "en9".into(), addr: Ipv4Addr::new(10, 1, 2, 3), prefix: 24, shared: false }];
+    let mut core = core_with(&b, &dir);
+    core.handle(1, Request::AcquireLease).await;
+    let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en13".into(), "en9".into()] }).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("tethering phone")), "{r:?}");
+    assert!(!b.calls().iter().any(|c| c.starts_with("set_internet_sharing")));
+    let r = core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en13".into()] }).await;
+    assert_eq!(code(&r), None, "{r:?}");
+    core.finish_sharing().await;
+    assert!(core.status().sharing_ports.iter().any(|p| p.ifname == "en13" && p.shared));
+    // nothing comes up for an unplugged port: that is no error
+    b.lock().knobs.sharing_never_back = true;
+    for (ports, fine) in [(vec!["en10".to_owned()], true), (vec!["en10".to_owned(), "en13".to_owned()], false)] {
+        let r = core.handle(1, Request::SetSharing { enabled: true, ports }).await;
+        assert_eq!(code(&r), None, "{r:?}");
+        core.finish_sharing().await;
+        assert_eq!(core.status().sharing_error.is_none(), fine);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -852,7 +1019,7 @@ async fn battery_idle_releases_the_awake_hold_and_lid_mode_power_never_does() {
     assert_eq!((cfg.power.auto_lid, cfg.power.idle_sleep_minutes), (true, 30), "defaults: automatic, 30 min");
     let b = FakeBackend::new();
     b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
-    let power = Arc::new(std::sync::Mutex::new(PowerFacts { battery_percent: Some(80), on_ac: false, thermal_critical: false }));
+    let power = Arc::new(std::sync::Mutex::new(PowerFacts { battery_percent: Some(80), on_ac: false, ..PowerFacts::default() }));
     let pw = Arc::clone(&power);
     let (events, _) = broadcast::channel(8);
     let mut core = Core::new(Arc::new(b.clone()), Dp, cfg, Box::new(move || *pw.lock().unwrap()), events);
@@ -908,6 +1075,533 @@ async fn battery_idle_releases_the_awake_hold_and_lid_mode_power_never_does() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The power-cut backup in the broker: a Mac at home on power and on the router's Wi-Fi, Routing off, setting on.
+struct Home {
+    dir: std::path::PathBuf,
+    b: FakeBackend,
+    power: Arc<std::sync::Mutex<PowerFacts>>,
+    core: Core<FakeBackend, Dp>,
+}
+
+impl Home {
+    fn cfg(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.ipc.state_dir = dir.to_string_lossy().into();
+        cfg.ipc.bootpd_leases = dir.join("dhcpd_leases").to_string_lossy().into();
+        cfg.power.power_cut_backup = true;
+        cfg
+    }
+    fn core(b: &FakeBackend, cfg: Config, power: &Arc<std::sync::Mutex<PowerFacts>>) -> Core<FakeBackend, Dp> {
+        let pw = Arc::clone(power);
+        let (events, _) = broadcast::channel(8);
+        Core::new(Arc::new(b.clone()), Dp, cfg, Box::new(move || *pw.lock().unwrap()), events)
+    }
+    async fn new(change: impl FnOnce(&mut Config)) -> Self {
+        let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("enabled"), "0").unwrap();
+        let b = FakeBackend::new();
+        let power = Arc::new(std::sync::Mutex::new(PowerFacts { battery_percent: Some(90), on_ac: true, ..PowerFacts::default() }));
+        let mut cfg = Self::cfg(&dir);
+        change(&mut cfg);
+        let core = Self::core(&b, cfg, &power);
+        let mut h = Self { dir, b, power, core };
+        h.wifi(true);
+        h.phone(true);
+        h.core.tick().await;
+        h
+    }
+    fn wifi(&self, on: bool) {
+        let up = platform::WifiUplink { ifname: "en0".into(), addr: Ipv4Addr::new(192, 168, 1, 23), prefix: 24 };
+        self.b.lock().knobs.wifi = on.then_some(up);
+    }
+    fn phone(&self, on: bool) {
+        self.b.lock().knobs.usb_phones = (!on).then(Vec::new);
+        self.b.set_phone(if on { FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)) } else { platform::PhoneLinkState::Absent });
+    }
+    fn ac(&self, on: bool) {
+        self.power.lock().unwrap().on_ac = on;
+    }
+    fn power_cut(&self) {
+        self.ac(false);
+        self.wifi(false);
+    }
+    /// Passes every 10 s.
+    async fn pass(&mut self, secs: u64) {
+        self.core.tick().await;
+        for _ in 0..secs / 10 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            self.core.tick().await;
+        }
+    }
+    fn view(&self) -> BackupView {
+        self.core.status().backup
+    }
+    fn routing(&self) -> bool {
+        self.core.status().enabled && self.b.lock().carrier_enabled
+    }
+    /// Held awake, lid closed included.
+    fn awake(&self) -> bool {
+        let s = self.b.lock();
+        !s.awake.is_empty() && s.lid_mode
+    }
+    fn count(&self, call: &str) -> usize {
+        self.b.calls().iter().filter(|c| *c == call).count()
+    }
+    fn persisted(&self) -> String {
+        std::fs::read_to_string(self.dir.join("enabled")).unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn power_cut_backup_starts_stays_up_and_ends_by_itself() {
+    let mut h = Home::new(|_| {}).await;
+    assert_eq!(h.view(), BackupView::Ready);
+    assert!(h.awake() && !h.routing(), "awake to notice a cut, sharing nothing");
+    h.pass(600).await;
+    assert!(!h.routing());
+
+    h.power_cut();
+    h.pass(10).await;
+    assert!(!h.routing(), "the Wi-Fi may come back");
+    h.pass(10).await;
+    assert_eq!(h.view(), BackupView::Sharing);
+    assert!(h.routing() && h.awake());
+    assert_eq!(h.persisted(), "0", "Routing itself stays off for later");
+    assert_eq!(h.count("disable_lid_mode"), 0, "a closed Mac is never let to sleep on the way");
+
+    // phones doze for hours (nobody online): it must not sleep, a closed Mac could not be woken by them
+    h.pass(2 * 3600).await;
+    assert!(h.routing() && h.awake());
+    // until the battery cutoff
+    h.power.lock().unwrap().battery_percent = Some(20);
+    h.pass(10).await;
+    assert!(!h.awake());
+    h.power.lock().unwrap().battery_percent = Some(21);
+
+    h.ac(true);
+    h.pass(170).await;
+    assert!(h.routing(), "the router is still booting");
+    let sleeps = h.count("sleep_if_lid_closed");
+    h.pass(10).await;
+    assert!(!h.routing());
+    assert!(h.awake(), "or it would sleep through the next cut");
+    assert_eq!(h.count("sleep_if_lid_closed"), sleeps);
+    h.wifi(true);
+    h.pass(10).await;
+    assert_eq!(h.view(), BackupView::Ready);
+    // and again
+    h.power_cut();
+    h.pass(20).await;
+    assert!(h.routing());
+    let told: Vec<_> = h.core.status().notices.iter().map(|n| n.title.clone()).collect();
+    let cut = "Power cut: sharing the phone's internet";
+    assert_eq!(told.iter().filter(|t| *t == cut).count(), 2, "{told:?}");
+    assert_eq!(told.iter().filter(|t| *t == "Power is back").count(), 1, "{told:?}");
+}
+
+/// Lid closed all the time: one release of the lid mode puts the Mac to sleep, and it misses what comes next.
+#[tokio::test(start_paused = true)]
+async fn a_closed_mac_stays_awake_from_one_power_cut_to_the_next() {
+    // a blip: the power is back before anything was shared, the router boots
+    let mut h = Home::new(|_| {}).await;
+    h.power_cut();
+    h.pass(10).await;
+    h.ac(true);
+    h.pass(120).await;
+    assert!(h.awake() && !h.routing());
+    h.wifi(true);
+    h.pass(1200).await;
+    // a real one, and a second one before the Mac was back on the Wi-Fi
+    h.power_cut();
+    h.pass(3600).await;
+    assert!(h.routing());
+    h.ac(true);
+    h.pass(300).await;
+    assert!(!h.routing());
+    h.ac(false);
+    h.pass(20).await;
+    assert!(h.routing());
+    assert_eq!((h.count("disable_lid_mode"), h.count("sleep_if_lid_closed")), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn power_cut_backup_is_not_fooled() {
+    // off by default, and with the setting off the Mac is not held awake
+    let mut h = Home::new(|c| c.power.power_cut_backup = false).await;
+    assert_eq!(h.view(), BackupView::Off);
+    assert!(!h.awake());
+    h.power_cut();
+    h.pass(600).await;
+    assert!(!h.routing());
+    // only the charger
+    let mut h = Home::new(|_| {}).await;
+    h.ac(false);
+    h.pass(300).await;
+    h.wifi(false); // left the house with it
+    h.pass(600).await;
+    assert!(!h.routing() && !h.awake());
+    // only the Wi-Fi
+    let mut h = Home::new(|_| {}).await;
+    h.wifi(false);
+    h.pass(1200).await;
+    assert!(!h.routing() && !h.awake());
+    // sharing from Wi-Fi was chosen: there is nothing to fall back to
+    let mut h = Home::new(|c| c.phone.uplink_source = router_core::config::UplinkSource::Wifi).await;
+    h.power_cut();
+    h.pass(600).await;
+    assert!(!h.routing());
+    // closed, unplugged, opened somewhere else
+    let mut h = Home::new(|_| {}).await;
+    h.core.on_platform_event(PlatformEvent::Power(PowerEvent::WillSleep { ack: platform::SleepAckToken(1) })).await;
+    h.power_cut();
+    h.core.on_platform_event(PlatformEvent::Power(PowerEvent::DidWake)).await;
+    h.pass(600).await;
+    assert!(!h.routing());
+}
+
+#[tokio::test(start_paused = true)]
+async fn power_cut_backup_waits_for_the_phone_but_not_awake_for_ever() {
+    let mut h = Home::new(|c| c.phone.keep_mac_online = false).await;
+    h.phone(false);
+    h.pass(10).await;
+    h.power_cut();
+    h.pass(30).await;
+    assert_eq!(h.view(), BackupView::WaitingForPhone);
+    assert!(h.awake() && !h.routing());
+    assert_eq!(h.core.status().notices.last().unwrap().title, "Power cut: the phone is missing");
+    h.pass(600).await;
+    assert!(!h.awake(), "maybe it is in a bag");
+    assert_eq!(h.count("sleep_if_lid_closed"), 1);
+    h.phone(true);
+    h.pass(0).await;
+    assert!(h.routing() && h.awake(), "one pass after the phone is there");
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_routing_off_or_quitting_ends_the_backup_for_this_power_cut() {
+    for stop in [Request::SetEnabled { enabled: false }, Request::ReleaseLease] {
+        let mut h = Home::new(|_| {}).await;
+        assert_eq!(h.core.handle(1, Request::AcquireLease).await, Response::Ok);
+        h.power_cut();
+        h.pass(20).await;
+        assert!(h.routing());
+        assert_eq!(h.core.handle(1, stop).await, Response::Ok);
+        assert!(!h.routing());
+        assert_eq!(h.core.handle(1, Request::AcquireLease).await, Response::Ok); // the app opened again
+        h.pass(3600).await;
+        assert!(!h.routing() && !h.awake(), "stays off");
+        h.ac(true);
+        h.wifi(true);
+        h.pass(10).await;
+        assert_eq!(h.view(), BackupView::Ready);
+        h.power_cut();
+        h.pass(20).await;
+        assert!(h.routing(), "the next cut counts again");
+    }
+    // Routing switched on by hand during the cut: it is the user's from then on
+    let mut h = Home::new(|_| {}).await;
+    h.core.handle(1, Request::AcquireLease).await;
+    h.power_cut();
+    h.pass(20).await;
+    h.core.handle(1, Request::SetEnabled { enabled: true }).await;
+    h.ac(true);
+    h.pass(600).await;
+    assert!(h.routing());
+    assert_eq!(h.count("disable_carrier(TetherSource)"), 0);
+}
+
+/// Setting "Turn the hotspot off when there is no internet to share", Routing on.
+impl Home {
+    async fn following(change: impl FnOnce(&mut Config)) -> Self {
+        let mut h = Home::new(|c| {
+            c.phone.stop_without_source = true;
+            change(c);
+        })
+        .await;
+        h.phone(false);
+        h.hotspot(false);
+        h.pass(10).await;
+        h.core.handle(1, Request::AcquireLease).await;
+        assert_eq!(h.core.handle(1, Request::SetEnabled { enabled: true }).await, Response::Ok);
+        h
+    }
+    /// The hotspot is up: it has the Wi-Fi radio.
+    fn hotspot(&self, up: bool) {
+        {
+            let k = &mut self.b.lock().knobs;
+            (k.no_bridge, k.sharing_stalled) = (!up, !up); // switched on in System Settings, up or not
+        }
+        self.wifi(!up);
+    }
+    fn cable(&self, on: bool) {
+        let up = platform::EthernetUplink { ifname: "en11".into(), addr: Ipv4Addr::new(192, 168, 0, 107), prefix: 24, shared: false };
+        self.b.lock().knobs.ethernet = if on { vec![up] } else { vec![] };
+    }
+    fn waits(&self) -> bool {
+        let st = self.core.status();
+        assert!(!st.waiting_for_source || st.enabled, "Routing stays on for the user");
+        st.waiting_for_source && !self.b.lock().carrier_enabled
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hotspot_runs_only_while_there_is_internet_to_share() {
+    let mut h = Home::following(|c| c.phone.keep_mac_online = false).await;
+    assert!(h.waits() && h.awake(), "nothing to share: the Mac stays on its Wi-Fi, and awake to notice a phone");
+    h.pass(600).await;
+    assert!(h.waits() && h.count("ensure_carrier(TetherSource)") == 0, "its own Wi-Fi is no reason to start: {:?}", h.b.calls());
+    // the phone comes, although "keep this Mac online" is off
+    h.phone(true);
+    h.pass(0).await;
+    assert!(h.routing() && !h.waits(), "one pass after the phone is there");
+    h.hotspot(true);
+    h.pass(300).await;
+    // gone for less than a minute, then for good
+    h.phone(false);
+    h.pass(50).await;
+    assert!(h.routing());
+    h.phone(true);
+    h.pass(20).await;
+    h.phone(false);
+    h.pass(50).await;
+    assert!(h.routing(), "a new minute");
+    h.pass(10).await;
+    assert!(h.waits() && h.awake());
+    assert_eq!(h.core.status().notices.last().unwrap().title, "Hotspot is off: no internet to share");
+    h.hotspot(false);
+    let starts = h.count("ensure_carrier(TetherSource)");
+    h.pass(1800).await;
+    assert!(h.waits());
+    assert_eq!(h.count("ensure_carrier(TetherSource)"), starts, "back on Wi-Fi: no start and stop in a circle");
+    // a cable does it too
+    h.cable(true);
+    h.pass(0).await;
+    assert!(h.routing());
+    assert_eq!(h.core.status().active_source.as_deref(), Some("ethernet"));
+    h.hotspot(true);
+    h.cable(false);
+    h.pass(60).await;
+    assert!(h.waits());
+    // switched off: the hotspot is there for its devices, internet or not
+    let settings = router_core::settings::Settings { stop_without_source: false, ..h.core.status().settings.unwrap() };
+    assert_eq!(h.core.handle(1, Request::SetSettings { settings: settings.clone() }).await, Response::Ok);
+    h.hotspot(true);
+    h.pass(1800).await;
+    assert!(h.routing() && !h.waits());
+    // switched on again while nothing is there: the running hotspot gets its minute
+    let settings = router_core::settings::Settings { stop_without_source: true, ..settings };
+    h.core.handle(1, Request::SetSettings { settings }).await;
+    h.pass(50).await;
+    assert!(h.routing());
+    h.pass(10).await;
+    assert!(h.waits());
+    // Routing off is off
+    h.core.handle(1, Request::SetEnabled { enabled: false }).await;
+    h.phone(true);
+    h.pass(300).await;
+    assert!(!h.routing() && !h.core.status().waiting_for_source);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_internet_on_battery_a_closed_mac_stays_awake_ten_minutes() {
+    let mut h = Home::following(|_| {}).await;
+    h.phone(true);
+    h.pass(0).await;
+    h.hotspot(true);
+    h.ac(false);
+    h.pass(100).await;
+    h.phone(false);
+    h.pass(60).await;
+    assert!(h.waits() && h.awake());
+    assert_eq!(h.count("sleep_if_lid_closed"), 0, "not even for a moment: the phone may be on its way");
+    h.pass(590).await;
+    assert!(h.awake());
+    h.pass(20).await;
+    assert!(!h.awake() && h.count("sleep_if_lid_closed") == 1, "maybe it is in a bag");
+    h.phone(true);
+    h.pass(0).await;
+    assert!(h.routing() && h.awake());
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_internet_leaves_the_other_ways_to_share_alone() {
+    // "Share from" this Mac's Wi-Fi: nothing to wait for
+    let h = Home::following(|c| c.phone.uplink_source = router_core::config::UplinkSource::Wifi).await;
+    assert!(h.routing() && !h.waits());
+    // only wired ports are shared: the Wi-Fi is the source, and no hotspot takes it away
+    let mut h = Home::following(|_| {}).await;
+    let port = |ifname: &str, wifi: bool| platform::SharingPort { ifname: ifname.into(), name: ifname.into(), wifi, present: true, shared: !wifi };
+    h.b.lock().knobs.sharing_ports = Some(vec![port("en0", true), port("en7", false)]);
+    h.core.safety_tick().await;
+    assert!(h.routing() && !h.waits());
+    h.pass(600).await;
+    assert!(h.routing());
+    h.wifi(false);
+    h.pass(60).await;
+    assert!(h.waits(), "the Wi-Fi is gone too");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_does_not_drop_a_hotspot_whose_phone_comes_right_back() {
+    let mut h = Home::following(|_| {}).await;
+    h.phone(true);
+    h.pass(0).await;
+    h.hotspot(true);
+    h.pass(60).await;
+    // killed: the hotspot is still up, the phone link has to come up again
+    let mut cfg = Home::cfg(&h.dir);
+    cfg.phone.stop_without_source = true;
+    let stops = h.count("disable_carrier(TetherSource)");
+    h.phone(false);
+    h.core = Home::core(&h.b, cfg.clone(), &h.power);
+    h.pass(20).await;
+    h.phone(true);
+    h.pass(120).await;
+    assert!(h.routing());
+    assert_eq!(h.count("disable_carrier(TetherSource)"), stops);
+    // after a restart of the Mac there is no hotspot yet: nothing starts without a source
+    h.phone(false);
+    h.hotspot(false);
+    h.b.lock().carrier_enabled = false;
+    let starts = h.count("ensure_carrier(TetherSource)");
+    h.core = Home::core(&h.b, cfg, &h.power);
+    h.pass(300).await;
+    assert!(h.waits());
+    assert_eq!(h.count("ensure_carrier(TetherSource)"), starts);
+}
+
+/// Nothing but the phone link itself says that the phone is gone: the minute must end on time, without waiting for the
+/// next safety pass.
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_stops_the_hotspot_on_time() {
+    let mut h = Home::following(|_| {}).await;
+    h.phone(true);
+    h.pass(0).await;
+    h.hotspot(true);
+    let mut cfg = Home::cfg(&h.dir);
+    cfg.phone.stop_without_source = true;
+    let core = std::mem::replace(&mut h.core, Home::core(&h.b, cfg.clone(), &h.power));
+    let (_tx, rx) = mpsc::channel(8);
+    let (_ptx, prx) = mpsc::channel(8);
+    let (_sd, sd_rx) = watch::channel(false);
+    let task = tokio::spawn(core.run(rx, prx, sd_rx));
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    h.phone(false);
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert!(h.b.lock().carrier_enabled);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!h.b.lock().carrier_enabled, "60 s after the phone went");
+    h.phone(true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(h.b.lock().carrier_enabled, "back within seconds");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_restart_in_a_power_cut_goes_on_sharing() {
+    let mut h = Home::new(|_| {}).await;
+    h.power_cut();
+    h.pass(60).await;
+    assert!(h.routing());
+    h.b.lock().calls.clear();
+    h.core = Home::core(&h.b, Home::cfg(&h.dir), &h.power);
+    h.core.tick().await;
+    assert!(h.routing() && h.awake());
+    assert_eq!(h.count("recover_from_crash(resume)"), 1, "TetherSource and the wired port are left as they are");
+    // the same while the phone is still missing
+    let mut w = Home::new(|_| {}).await;
+    w.phone(false);
+    w.power_cut();
+    w.pass(60).await;
+    assert_eq!(w.view(), BackupView::WaitingForPhone);
+    w.core = Home::core(&w.b, Home::cfg(&w.dir), &w.power);
+    w.pass(10).await;
+    assert_eq!(w.view(), BackupView::WaitingForPhone);
+    w.phone(true);
+    w.pass(0).await;
+    assert!(w.routing());
+    // (marked as sharing at once, not at the next refresh)
+    w.phone(false);
+    w.core = Home::core(&w.b, Home::cfg(&w.dir), &w.power);
+    w.pass(0).await;
+    assert!(w.routing());
+    // over: the mark goes too, and the next start is an ordinary one
+    h.ac(true);
+    h.pass(200).await;
+    assert!(!h.routing() && !h.dir.join("backup_active").exists());
+    // an old mark (the Mac was off for a while) resumes nothing
+    std::fs::write(h.dir.join("backup_active"), "sharing").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(h.dir.join("backup_active")).unwrap().set_modified(old).unwrap();
+    h.power_cut();
+    h.core = Home::core(&h.b, Home::cfg(&h.dir), &h.power);
+    h.pass(600).await;
+    assert!(!h.routing());
+    assert!(!h.dir.join("backup_active").exists());
+}
+
+/// Heat ends standby and sharing alike, but not the short readings that pass by themselves.
+#[tokio::test(start_paused = true)]
+async fn heat_ends_the_awake_hold_only_when_it_lasts() {
+    let mut h = Home::new(|_| {}).await;
+    for cut in [false, true] {
+        if cut {
+            h.power_cut();
+            h.pass(20).await;
+            assert!(h.routing());
+        }
+        let sleeps = h.count("sleep_if_lid_closed");
+        h.power.lock().unwrap().thermal_critical = true;
+        h.pass(240).await;
+        assert!(h.awake(), "4 min: the longest reading seen live");
+        h.pass(60).await;
+        assert!(!h.awake());
+        h.pass(120).await;
+        assert_eq!(h.count("sleep_if_lid_closed"), sleeps + 1, "put to sleep once");
+        h.power.lock().unwrap().thermal_critical = false;
+        h.pass(10).await;
+        assert!(h.awake());
+        // macOS about to act itself: at once
+        h.power.lock().unwrap().thermal_emergency = true;
+        h.pass(0).await;
+        assert!(!h.awake());
+        h.power.lock().unwrap().thermal_emergency = false;
+        h.pass(0).await;
+    }
+}
+
+/// The broker's own loop finds the cut from the events alone (its safety pass comes only every 60 s).
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_starts_and_ends_the_backup_on_time() {
+    let mut h = Home::new(|_| {}).await;
+    let core = std::mem::replace(&mut h.core, Home::core(&h.b, Home::cfg(&h.dir), &h.power));
+    let (_tx, rx) = mpsc::channel(8);
+    let (ptx, prx) = mpsc::channel(8);
+    let (_sd, sd_rx) = watch::channel(false);
+    let task = tokio::spawn(core.run(rx, prx, sd_rx));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    h.power_cut();
+    ptx.send(PlatformEvent::Power(PowerEvent::BatteryChanged { percent: 90, on_ac: false })).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(19)).await;
+    assert!(!h.b.lock().carrier_enabled);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(h.b.lock().carrier_enabled, "20 s after the cut");
+    h.ac(true);
+    ptx.send(PlatformEvent::Power(PowerEvent::BatteryChanged { percent: 89, on_ac: true })).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(179)).await;
+    assert!(h.b.lock().carrier_enabled);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!h.b.lock().carrier_enabled, "3 min after the power came back");
+    task.abort();
+}
+
 /// Any local account may open the status socket: a flood of idle connections must neither exhaust the root broker
 /// nor lock the app out once they go away.
 #[tokio::test]
@@ -915,7 +1609,7 @@ async fn a_connection_flood_is_capped_and_the_broker_keeps_answering() {
     use tokio::io::AsyncReadExt;
     let e = start(uid()).await;
     let mut flood = Vec::new();
-    for _ in 0..(lanloomd::server::MAX_CONNECTIONS + 8) {
+    for _ in 0..(lanloomd::server::MAX_PER_USER + 8) {
         flood.push(tokio::net::UnixStream::connect(&e.status).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -931,10 +1625,92 @@ async fn a_connection_flood_is_capped_and_the_broker_keeps_answering() {
     // the control socket has its own slots: the app still gets through during the flood
     let mut c = Client::connect(&e.ctl).await;
     assert!(matches!(c.call(Request::GetStatus).await, Response::Status(_)));
+    // subscribers that hang up free their slots at once, although no status change comes along
+    drop(flood);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut subs = Vec::new();
+    for _ in 0..lanloomd::server::MAX_PER_USER {
+        let mut s = Client::connect(&e.status).await;
+        assert!(matches!(s.call(Request::Subscribe).await, Response::Status(_)));
+        subs.push(s);
+    }
+    let flood = subs;
     // once the flood goes away, the status socket serves again
     drop(flood);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut s = Client::connect(&e.status).await;
     assert!(matches!(s.call(Request::GetStatus).await, Response::Status(_)));
     let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+/// Whatever is left of the state files (a full disk, a crash, a bad backup): the broker starts, answers, and does not
+/// switch a hotspot on by itself.
+#[tokio::test(start_paused = true)]
+async fn damaged_state_files_never_stop_the_broker_or_start_routing() {
+    let files = ["enabled", "settings.json", "devices.json", "usage.json", "engine_placement", "backup_active", "dhcpd_leases"];
+    let junk: [&[u8]; 9] =
+        [b"", b"\0", b"{", b"null", b"[]", b"{\"days\":{\"x\":-1},\"dns_upstreams\":7}", b"\xff\xfe\x00\xd8", b"1e999", &[b'9'; 70_000]];
+    for file in files {
+        for bytes in junk {
+            let dir = std::env::temp_dir().join(format!("lanloom-core-{}", rand()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("enabled"), "0").unwrap();
+            std::fs::write(dir.join(file), bytes).unwrap();
+            let b = FakeBackend::new();
+            b.set_phone(FakeBackend::phone_up(Ipv4Addr::new(10, 136, 188, 1)));
+            let mut cfg = Home::cfg(&dir);
+            cfg.power.power_cut_backup = false;
+            let mut core = Home::core(&b, cfg, &Arc::default());
+            for _ in 0..3 {
+                tokio::time::advance(Duration::from_secs(61)).await;
+                core.safety_tick().await;
+                core.meter_tick();
+            }
+            let what = format!("{file} = {:?}", String::from_utf8_lossy(&bytes[..bytes.len().min(20)]));
+            assert!(!b.lock().carrier_enabled && !core.status().enabled, "{what}: routing started");
+            assert_eq!(b.lock().uplinks.len(), 1, "{what}: the Mac is online through the phone");
+            let r = core.handle(1, Request::SetEnabled { enabled: true }).await;
+            assert!(matches!(r, Response::Ok), "{what}: {r:?}");
+            assert_eq!(std::fs::read_to_string(dir.join("enabled")).unwrap(), "1", "{what}");
+            assert!(b.lock().carrier_enabled, "{what}: Routing by hand");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// The adapter that once had a PC behind it goes to the router now: it is taken off the list of the hotspot's ports, for
+/// good and with a word about it, and cannot be put back while the router is there.
+#[tokio::test(start_paused = true)]
+async fn a_port_to_the_router_leaves_the_settings() {
+    let wired = router_core::settings::WiredPort { ifname: "en11".into(), service_name: "USB LAN".into() };
+    let mut h = Home::new(|c| {
+        c.lan.wired = vec![router_core::config::WiredConfig {
+            ifname: "en11".into(),
+            service_name: "USB LAN".into(),
+            standalone_addr: (Ipv4Addr::UNSPECIFIED, 0),
+            mode: platform::MemberAddrMode::KeepAddrWhileBridged,
+        }];
+        c.power.power_cut_backup = false;
+    })
+    .await;
+    let ports = |h: &Home| h.core.status().settings.unwrap().wired_ports;
+    assert_eq!(ports(&h), std::slice::from_ref(&wired), "nothing behind it: as the user set it");
+    let cable = platform::EthernetUplink { ifname: "en11".into(), addr: Ipv4Addr::new(192, 168, 0, 107), prefix: 24, shared: false };
+    h.b.lock().knobs.ethernet = vec![cable];
+    h.pass(20).await;
+    assert!(ports(&h).is_empty());
+    let saved: router_core::settings::Settings =
+        serde_json::from_slice(&std::fs::read(h.dir.join("settings.json")).unwrap()).unwrap();
+    assert!(saved.wired_ports.is_empty(), "after a restart as well");
+    let told = h.core.status().notices.iter().filter(|n| n.kind == router_core::notify::NoticeKind::WiredPort).count();
+    assert_eq!(told, 1, "once");
+
+    let mut again = saved.clone();
+    again.wired_ports = vec![wired];
+    let r = h.core.handle(1, Request::SetSettings { settings: again }).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("router")), "{r:?}");
+    // the other way to join it to the hotspot: Internet Sharing's own list
+    let r = h.core.handle(1, Request::SetSharing { enabled: true, ports: vec!["en0".into(), "en11".into()] }).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("router")), "{r:?}");
+    let _ = std::fs::remove_dir_all(&h.dir);
 }

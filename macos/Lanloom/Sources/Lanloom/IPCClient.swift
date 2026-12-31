@@ -8,9 +8,17 @@ final class IPCConnection: @unchecked Sendable {
     private var buffer = Data()
     private let lock = NSLock()
 
-    init?(path: String) {
+    /// `answerWithin`: a read that takes longer ends the connection (0 = wait for ever: updates may be hours apart).
+    init?(path: String, answerWithin: TimeInterval = 0) {
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        // Without this, writing to a service that has just gone away (restart, update) kills the whole app (SIGPIPE).
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        for (option, seconds) in [(SO_SNDTIMEO, 5), (SO_RCVTIMEO, answerWithin)] {
+            var t = timeval(tv_sec: Int(seconds), tv_usec: Int32((seconds - seconds.rounded(.down)) * 1_000_000))
+            setsockopt(fd, SOL_SOCKET, option, &t, socklen_t(MemoryLayout<timeval>.size))
+        }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
@@ -29,6 +37,9 @@ final class IPCConnection: @unchecked Sendable {
 
     deinit { close(fd) }
 
+    /// End it from any thread: a reader blocked in `receive` returns nil.
+    func end() { shutdown(fd, SHUT_RDWR) }
+
     func send(_ r: Request) -> Bool {
         guard let d = r.frame() else { return false }
         lock.lock(); defer { lock.unlock() }
@@ -36,6 +47,7 @@ final class IPCConnection: @unchecked Sendable {
             var off = 0
             while off < d.count {
                 let n = write(fd, p.baseAddress!.advanced(by: off), d.count - off)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 off += n
             }
@@ -57,6 +69,7 @@ final class IPCConnection: @unchecked Sendable {
             }
             var chunk = [UInt8](repeating: 0, count: 8192)
             let n = read(fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
             buffer.append(contentsOf: chunk[0..<n])
         }

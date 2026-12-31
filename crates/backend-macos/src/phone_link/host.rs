@@ -168,10 +168,23 @@ pub struct MacPhoneLink {
     remote_readers: Mutex<Vec<JoinHandle<()>>>,
     state_rx: watch::Receiver<PhoneLinkState>,
     shutdown: watch::Sender<bool>,
+    /// `Broker` placement: the engine, and the task that ends when it has ended.
+    engine: Option<(tokio::task::AbortHandle, JoinHandle<()>)>,
     tasks: Vec<JoinHandle<()>>,
     applied: Arc<Mutex<Applied>>,
     journal: PathBuf,
 }
+
+/// The engine holds the phone's USB interfaces until it ends, and the next link cannot open the phone before that: wait
+/// for its orderly end (at once, normally), and end it by force when it is stuck.
+async fn end_engine(abort: tokio::task::AbortHandle, mut end: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(ENGINE_END, &mut end).await.is_err() {
+        tracing::warn!("the phone link engine did not stop within {ENGINE_END:?}: ending it");
+        abort.abort();
+        let _ = tokio::time::timeout(ENGINE_END, end).await;
+    }
+}
+const ENGINE_END: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl MacPhoneLink {
     pub fn open(spec: &PhoneLinkSpec, state_dir: &str) -> io::Result<Self> {
@@ -197,6 +210,7 @@ impl MacPhoneLink {
         let (shutdown, sd_rx) = watch::channel(false);
         let applied = Arc::new(Mutex::new(Applied { addr: None, scoped_gw: None }));
         let mut tasks = Vec::new();
+        let (mut engine_abort, mut engine_end) = (None, None);
         let cfg = LinkConfig { host_mac: mac, hold_grace: spec.hold_grace, verify_timeout: spec.gateway_verify_timeout };
 
         match spec.engine_placement {
@@ -206,7 +220,8 @@ impl MacPhoneLink {
                 let tx = BpfTx::new(sys::dup_fd(&bpf)?);
                 let engine = Engine::new(cfg, NusbSource::new(spec.usb_serial.clone()), rx, tx, rep_tx);
                 let engine_task = tokio::spawn(engine.run(sd_rx));
-                tasks.push(tokio::spawn(async move {
+                engine_abort = Some(engine_task.abort_handle());
+                engine_end = Some(tokio::spawn(async move {
                     // Surface an engine panic instead of losing it in a detached task.
                     match engine_task.await {
                         Ok(c) => tracing::info!("engine stopped: {c:?}"),
@@ -233,6 +248,7 @@ impl MacPhoneLink {
             remote_readers: Mutex::new(Vec::new()),
             state_rx,
             shutdown,
+            engine: engine_abort.zip(engine_end),
             tasks,
             applied,
             journal,
@@ -298,6 +314,9 @@ impl MacPhoneLink {
 
     pub async fn close(mut self) -> io::Result<()> {
         self.shutdown.send_replace(true);
+        if let Some((abort, end)) = self.engine.take() {
+            end_engine(abort, end).await;
+        }
         for t in self.tasks.drain(..) {
             t.abort();
         }
@@ -338,18 +357,53 @@ pub async fn run_engine_remote(spec: PhoneLinkSpec, mut fds: Vec<OwnedFd>, contr
     let mut sock = tokio::net::UnixStream::from_std(std_sock)?;
     let engine = Engine::new(cfg, NusbSource::new(spec.usb_serial.clone()), rx, tx, rep_tx);
     let run = tokio::spawn(engine.run(sd_rx));
-    while let Some(r) = rep_rx.recv().await {
-        let body = serde_json::to_vec(&r).map_err(io::Error::other)?;
-        sock.write_all(&(body.len() as u32).to_le_bytes()).await?;
-        sock.write_all(&body).await?;
+    let passed_on = async {
+        while let Some(r) = rep_rx.recv().await {
+            let body = serde_json::to_vec(&r).map_err(io::Error::other)?;
+            sock.write_all(&(body.len() as u32).to_le_bytes()).await?;
+            sock.write_all(&body).await?;
+        }
+        Ok(())
     }
-    run.abort();
-    Ok(())
+    .await;
+    run.abort(); // also when the broker is gone: the phone must be let go
+    passed_on
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing a link waits for the engine to let go of the phone, and does not wait for ever for a stuck one.
+    #[tokio::test(start_paused = true)]
+    async fn closing_ends_the_engine_even_when_it_is_stuck() {
+        struct Phone(Arc<std::sync::atomic::AtomicBool>); // held by the engine
+        impl Drop for Phone {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for stuck in [false, true] {
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let phone = Phone(Arc::clone(&released));
+            let engine = tokio::spawn(async move {
+                let _phone = phone;
+                if stuck {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            });
+            let abort = engine.abort_handle();
+            let end = tokio::spawn(async move {
+                let _ = engine.await;
+            });
+            let t0 = tokio::time::Instant::now();
+            end_engine(abort, end).await;
+            assert!(released.load(Ordering::SeqCst), "the phone is free for the next link (stuck: {stuck})");
+            let took = t0.elapsed();
+            assert!(if stuck { took <= ENGINE_END * 2 } else { took < std::time::Duration::from_millis(100) }, "{took:?}");
+        }
+    }
 
     #[test]
     fn host_mac_is_stable_local_unicast() {

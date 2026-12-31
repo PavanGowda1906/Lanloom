@@ -1,0 +1,126 @@
+[
+  {
+    "op" : "hello",
+    "version" : 1
+  },
+  {
+    "op" : "acquire_lease"
+  },
+  {
+    "op" : "heartbeat"
+  },
+  {
+    "op" : "release_lease"
+  },
+  {
+    "enabled" : true,
+    "op" : "set_enabled"
+  },
+  {
+    "enabled" : false,
+    "op" : "set_lid_mode"
+  },
+  {
+    "action" : "lan",
+    "op" : "repair"
+  },
+  {
+    "action" : "firewall",
+    "op" : "repair"
+  },
+  {
+    "action" : "carrier",
+    "op" : "repair"
+  },
+  {
+    "action" : "phone_link",
+    "op" : "repair"
+  },
+  {
+    "action" : "all",
+    "op" : "repair"
+  },
+  {
+    "confirmed" : true,
+    "op" : "restore_stock_firewall"
+  },
+  {
+    "blocked" : true,
+    "mac" : "02:00:00:00:00:02",
+    "op" : "set_device_blocked"
+  },
+  {
+    "mac" : "02:00:00:00:00:02",
+    "name" : "J6 \"x\" 🛰",
+    "op" : "set_device_name"
+  },
+  {
+    "mac" : "02:00:00:00:00:02",
+    "name" : null,
+    "op" : "set_device_name"
+  },
+  {
+    "channel" : 149,
+    "op" : "set_hotspot",
+    "password" : null,
+    "security" : "WPA2\/WPA3 Personal",
+    "ssid" : "example"
+  },
+  {
+    "channel" : 6,
+    "op" : "set_hotspot",
+    "password" : "only-an-example",
+    "security" : "WPA3 Personal",
+    "ssid" : "example"
+  },
+  {
+    "op" : "set_engine_placement",
+    "placement" : "dataplane"
+  },
+  {
+    "op" : "set_engine_placement",
+    "placement" : "broker"
+  },
+  {
+    "op" : "set_settings",
+    "settings" : {
+      "allow_lan_to_mac" : false,
+      "auto_lid" : true,
+      "daily_data_warning_mb" : 0,
+      "dns_upstreams" : [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "hold_grace_secs" : 30,
+      "idle_sleep_minutes" : 30,
+      "keep_mac_online" : true,
+      "lid_cutoff_percent" : 20,
+      "local_names" : [
+
+      ],
+      "pause_airdrop" : false,
+      "phone_dns_fallback" : true,
+      "power_cut_backup" : true,
+      "stop_without_source" : true,
+      "uplink_source" : "auto",
+      "usb_serial" : "PHONESERIAL01",
+      "wired_ports" : [
+
+      ]
+    }
+  },
+  {
+    "enabled" : true,
+    "op" : "set_sharing",
+    "ports" : [
+      "en0",
+      "en11"
+    ]
+  },
+  {
+    "op" : "get_status"
+  },
+  {
+    "op" : "subscribe"
+  }
+]

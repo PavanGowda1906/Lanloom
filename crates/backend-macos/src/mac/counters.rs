@@ -55,7 +55,16 @@ mod tests {
         for _ in 0..50 {
             s.send_to(&[0u8; 1000], addr).unwrap();
         }
-        let (i1, o1) = *super::all().get("lo0").unwrap();
+        // (failed once in ~55 runs, with other test programs busy on lo0: give the counters a moment)
+        let read = || *super::all().get("lo0").unwrap();
+        let (mut i1, mut o1) = read();
+        for _ in 0..20 {
+            if i1 >= i0 + 50_000 && o1 >= o0 + 50_000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (i1, o1) = read();
+        }
         assert!(i1 >= i0 + 50_000 && o1 >= o0 + 50_000, "{i0}->{i1} {o0}->{o1}");
     }
 }

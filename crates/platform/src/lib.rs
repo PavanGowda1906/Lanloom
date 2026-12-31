@@ -311,6 +311,17 @@ pub struct WifiUplink {
     pub prefix: u8,
 }
 
+/// A wired port of this Mac with a router behind it (a cable to the home router): a possible internet source, and never
+/// a port to join to the hotspot's network: two networks with a DHCP server each would become one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EthernetUplink {
+    pub ifname: String,
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    /// Selected in Internet Sharing ("To devices using"): macOS shares *to* it, so it cannot be the source.
+    pub shared: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EthernetPort {
     pub ifname: String,
@@ -375,6 +386,7 @@ pub struct CarrierToken {
 /// Kernel NAT for LAN clients out of the phone link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NatSpec {
+    /// Empty: no way out yet. Only the rules for the LAN's own devices are loaded.
     pub ext_ifname: String,
     pub lan_cidrs: Vec<(Ipv4Addr, u8)>,
     /// The phone's tether subnet: LAN clients may not reach it.
@@ -537,6 +549,12 @@ pub trait PlatformBackend: Send + Sync + 'static {
         None
     }
 
+    /// Does any of these servers on the internet answer over this interface? `None` = cannot be tried. Blocking (up to
+    /// 5 s): call from a blocking thread.
+    fn internet_reachable(&self, _ifname: &str, _servers: &[Ipv4Addr]) -> Option<bool> {
+        None
+    }
+
     // --- hotspot (Wi-Fi access point) settings ---
     fn hotspot_settings(&self) -> impl Future<Output = Result<Option<HotspotSettings>>> + Send {
         async { Ok(None) }
@@ -563,6 +581,23 @@ pub trait PlatformBackend: Send + Sync + 'static {
     }
     /// Internet Sharing's own on/off switch (`None` = not readable here).
     fn internet_sharing_on(&self) -> Option<bool> {
+        None
+    }
+    /// Wired ports with a router behind them, in the order of the Mac's network services.
+    fn ethernet_uplinks(&self) -> Vec<EthernetUplink> {
+        Vec::new()
+    }
+    /// A router is behind this wired port, whatever kind of port it is (a phone that tethers is one). Never the Wi-Fi.
+    fn leads_to_router(&self, ifname: &str) -> bool {
+        self.ethernet_uplinks().iter().any(|e| e.ifname == ifname)
+    }
+    /// A bridge that exists and is not Internet Sharing's (virtual machines make `bridge1NN` interfaces too).
+    fn foreign_bridge(&self, _name: &str) -> bool {
+        false
+    }
+    /// The system's number for an interface (`None`: there is no such interface now). An adapter that was pulled out can come
+    /// back under the same name with another number.
+    fn interface_index(&self, _ifname: &str) -> Option<u32> {
         None
     }
     /// The Mac's Wi-Fi as a client with an IPv4 address (not while it is the hotspot's access point).

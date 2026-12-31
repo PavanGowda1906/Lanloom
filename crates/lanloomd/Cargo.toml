@@ -2,6 +2,7 @@
 name = "lanloomd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Privileged broker (root): owns the PlatformBackend, the reconciler loop and the IPC server."

@@ -16,19 +16,22 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
     /// Kinds the user can switch off (menu › Notifications), with their menu labels.
     static let kinds: [(key: String, label: String)] = [
         ("phone", "Phone Disconnected / Connected"),
+        ("internet", "Phone Without Internet / Back"),
         ("tethering", "USB Tethering Off"),
         ("hotspot", "Hotspot Off / Back"),
         ("devices", "Devices Connecting / Leaving"),
         ("new_device", "First-Time Devices"),
         ("lid", "Lid-Closed Mode Turned Off"),
         ("data", "Daily Data Warning"),
+        ("power_cut", "Power Cuts (Backup)"),
     ]
 
     static func group(of kind: String) -> String {
         switch kind {
         case "phone_disconnected", "phone_connected", "phone_in_use": return "phone"
+        case "phone_no_internet", "phone_internet_back": return "internet"
         case "tethering_off": return "tethering"
-        case "hotspot_down", "hotspot_up": return "hotspot"
+        case "hotspot_down", "hotspot_up", "wired_port": return "hotspot"
         case "new_device": return "new_device"
         case "device_joined", "device_left": return "devices"
         case "lid_reverted": return "lid"
@@ -43,9 +46,9 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         get { UInt64(defaults.string(forKey: "notices.lastShown") ?? "") ?? 0 }
         set { defaults.set(String(newValue), forKey: "notices.lastShown") }
     }
-    /// Bundle-less runs (swift run) have no notification center.
+    /// Only the app has a notification center (not `swift run`, not the tests).
     private var center: UNUserNotificationCenter? {
-        Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
+        Bundle.main.bundleURL.pathExtension == "app" ? UNUserNotificationCenter.current() : nil
     }
 
     override init() {

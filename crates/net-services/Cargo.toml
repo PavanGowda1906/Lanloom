@@ -2,6 +2,7 @@
 name = "net-services"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "DNS forwarder + cache + local .lan zone (PLAN.md §3.6). Runs in the unprivileged data plane."
@@ -10,7 +11,6 @@ description = "DNS forwarder + cache + local .lan zone (PLAN.md §3.6). Runs in 
 hickory-proto.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

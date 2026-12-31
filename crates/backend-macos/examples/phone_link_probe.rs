@@ -1,4 +1,4 @@
-//! Morning probes for the V2437 (PLAN.md M2R). Built overnight, **not run** overnight.
+//! Tries the phone link on a real phone, step by step, without the rest of Lanloom.
 //!
 //!   phone_link_probe list    [SERIAL]          read-only IORegistry scan; opens nothing (T-R2)
 //!   phone_link_probe tr0     [SERIAL]          open + claim the RNDIS comm interface for an instant, release (T-R0;

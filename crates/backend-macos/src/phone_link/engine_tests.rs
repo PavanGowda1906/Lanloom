@@ -23,6 +23,12 @@ struct PhoneNet {
     prefix: u8,
     gw_mac: Mac,
     answer_arp: bool,
+    answer_dhcp: bool,
+    /// USB transfers to it never complete.
+    takes_no_data: bool,
+    /// A bad cable: this many of 1000 answers are lost, as many arrive twice.
+    bad_per_mille: u64,
+    seed: u64,
     leases: HashMap<Mac, Ipv4Addr>,
     dhcp_log: Vec<DhcpType>,
     host_frames: Vec<Vec<u8>>,
@@ -44,6 +50,10 @@ fn new_phone() -> Shared {
         prefix: 24,
         gw_mac: [0x1a, 0xbe, 0x83, 0x24, 0xe8, 0x60],
         answer_arp: true,
+        answer_dhcp: true,
+        takes_no_data: false,
+        bad_per_mille: 0,
+        seed: 1,
         leases: HashMap::new(),
         dhcp_log: Vec::new(),
         host_frames: Vec::new(),
@@ -52,6 +62,14 @@ fn new_phone() -> Shared {
         keepalive_cmplts: Vec::new(),
         pending_ctl: VecDeque::new(),
     }))
+}
+
+fn mix(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 fn w32(v: &mut Vec<u8>, x: u32) {
@@ -146,6 +164,9 @@ fn phone_handle(net: &mut PhoneNet, frame: &[u8]) -> Vec<Vec<u8>> {
     let Some(m) = wire::parse_dhcp(u.body) else { return vec![] };
     let Some(kind) = m.kind() else { return vec![] };
     net.dhcp_log.push(kind);
+    if !net.answer_dhcp {
+        return vec![];
+    }
     let n = net.leases.len() as u8 + 1;
     let ip = *net.leases.entry(m.chaddr).or_insert_with(|| Ipv4Addr::new(0, 0, 0, n));
     // like a real DHCP server: never the gateway's own address
@@ -208,6 +229,9 @@ struct FakeOut {
 }
 impl BulkOut for FakeOut {
     async fn send(&mut self, transfer: Vec<u8>) -> std::io::Result<()> {
+        if lock(&self.phone).takes_no_data {
+            std::future::pending::<()>().await;
+        }
         if !self.alive.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("gone"));
         }
@@ -218,6 +242,16 @@ impl BulkOut for FakeOut {
             for r in replies {
                 let mut t = Vec::new();
                 rndis::push_packet(&mut t, &r, 16384).unwrap();
+                let (bad, luck) = {
+                    let mut n = lock(&self.phone);
+                    (n.bad_per_mille, mix(&mut n.seed) % 1000)
+                };
+                if luck < bad {
+                    continue;
+                }
+                if luck < 2 * bad {
+                    let _ = self.to_host.send(t.clone());
+                }
                 let _ = self.to_host.send(t);
             }
         }
@@ -241,9 +275,12 @@ struct FakeSource(mpsc::UnboundedReceiver<SourceEvent<FakeSession>>);
 impl DeviceSource for FakeSource {
     type Session = FakeSession;
     async fn next(&mut self) -> SourceEvent<FakeSession> {
-        match self.0.recv().await {
-            Some(e) => e,
-            None => std::future::pending().await,
+        loop {
+            match self.0.recv().await {
+                Some(SourceEvent::Attached(s)) if *s.rx.1.borrow() => {} // unplugged again before anybody looked
+                Some(e) => return e,
+                None => std::future::pending().await,
+            }
         }
     }
 }
@@ -384,6 +421,44 @@ async fn blink_with_new_gateway_mac_recovers_without_discover() {
     assert!(frames.iter().any(|f| wire::parse_arp(f).is_some_and(|a| a.sender_ip == a.target_ip)));
 }
 
+/// The phone stays on USB but takes no data, and opening it anew does not help. The hold must still end after its
+/// 30 s although the phone is "back" every few seconds, and everything must work again once the phone does.
+#[tokio::test(start_paused = true)]
+async fn a_phone_that_takes_no_data_ends_as_down_and_recovers() {
+    let mut h = start();
+    let first = h.attach();
+    h.report().await; // Up
+    lock(&h.phone).takes_no_data = true;
+    let t0 = tokio::time::Instant::now();
+    h.host_in.send(vec![vec![0xAA; 100]]).unwrap();
+    assert_eq!(h.report().await, LinkReport::Holding);
+    assert_eq!(t0.elapsed(), SEND_TIMEOUT, "not frozen for ever");
+    drop(first);
+    // what the USB source does: it finds the phone again at once, every time
+    let mut plugs = vec![h.attach()];
+    let down = loop {
+        match tokio::time::timeout(Duration::from_millis(5100), h.reports.recv()).await {
+            Ok(r) => break r.unwrap(),
+            Err(_) => plugs.push(h.attach()),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(120), "Down never came");
+    };
+    assert_eq!(down, LinkReport::Down);
+    assert!(t0.elapsed() <= Duration::from_secs(5 + 30 + 11), "{:?}", t0.elapsed());
+    // for hours: opened anew once in 10 s (5 s until the send gives up, 5 s pause), not without a break
+    let before = plugs.iter().filter(|p| p.to_host.as_ref().is_some_and(|t| t.is_closed())).count();
+    for _ in 0..200 {
+        plugs.push(h.attach());
+    }
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let opened = plugs.iter().filter(|p| p.to_host.as_ref().is_some_and(|t| t.is_closed())).count() - before;
+    assert!((10..=61).contains(&opened), "{opened} times in 10 min");
+    // it works again
+    lock(&h.phone).takes_no_data = false;
+    plugs.push(h.attach());
+    assert!(matches!(h.report().await, LinkReport::Up { .. }));
+}
+
 #[tokio::test(start_paused = true)]
 async fn phone_reboot_new_subnet_falls_back_to_dhcp() {
     let mut h = start();
@@ -416,6 +491,28 @@ async fn grace_expiry_reports_down_then_fresh_discover() {
     let _p2 = h.attach();
     assert!(matches!(h.report().await, LinkReport::Up { readdressed: false, .. }));
     assert_eq!(h.dhcp_log()[0], DhcpType::Discover);
+}
+
+#[tokio::test(start_paused = true)]
+async fn phone_back_without_a_working_dhcp_server_gives_the_address_up_and_recovers_later() {
+    let mut h = start();
+    let mut p = h.attach();
+    h.report().await;
+    p.unplug();
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(h.report().await, LinkReport::Holding);
+    lock(&h.phone).answer_arp = false;
+    lock(&h.phone).answer_dhcp = false;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _p2 = h.attach();
+    assert_eq!(h.report().await, LinkReport::Down);
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_secs(29) && took < Duration::from_secs(32), "gave up after {took:?}");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    lock(&h.phone).answer_dhcp = true; // the phone's DHCP server is alive again, same USB session
+    let t1 = tokio::time::Instant::now();
+    assert_eq!(h.report().await, up([10, 136, 188, 1], [10, 136, 188, 61], false));
+    assert!(t1.elapsed() < Duration::from_secs(10), "asked again within the retry step, took {:?}", t1.elapsed());
 }
 
 #[tokio::test(start_paused = true)]
@@ -578,4 +675,153 @@ fn rndis_framing_throughput_is_far_above_any_cell_link() {
     eprintln!("RNDIS aggregate+parse: {:.2} Gbit/s ({} frames in {:.3} s)", gbps, iters * 10, secs);
     let floor = if cfg!(debug_assertions) { 0.05 } else { 1.0 };
     assert!(gbps > floor, "{gbps} Gbit/s");
+}
+
+/// What the Mac knows from the reports: its address and gateway, and the gateway's hardware address in its ARP cache.
+#[derive(Default)]
+struct MacSide {
+    net: Option<(Ipv4Addr, Ipv4Addr)>,
+    cached: Option<Mac>,
+    holding: bool,
+}
+impl MacSide {
+    fn take(&mut self, h: &mut Harness, what: &str) {
+        while let Ok(r) = h.reports.try_recv() {
+            match r {
+                LinkReport::Up { addr, gateway, .. } => {
+                    if self.net.is_none_or(|(_, g)| g != gateway) {
+                        self.cached = Some(lock(&h.phone).gw_mac); // the Mac asks for a new gateway itself
+                    }
+                    self.net = Some((addr, gateway));
+                    self.holding = false;
+                }
+                LinkReport::GatewayMac { mac, .. } => {
+                    self.cached = Some(mac);
+                }
+                LinkReport::Holding => {
+                    assert!(self.net.is_some() && !self.holding, "{what}: held twice or without an address");
+                    self.holding = true;
+                }
+                LinkReport::Down => {
+                    assert!(self.net.is_some(), "{what}: down without an address");
+                    *self = Self::default();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Phones on bad cables: answers lost or doubled, USB dropping at any moment, a new hardware address or a new network
+/// afterwards, a phone that takes no data or gives no address for a while, noise on the wire. Once the phone behaves,
+/// the link must be up and carry data within 40 s, without anybody touching it.
+async fn bad_cables(lane: u64) {
+    let seeds = std::env::var("CABLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20u64);
+    for run in (0..seeds).map(|n| n * 2 + lane) {
+        let mut h = start();
+        let mut seed = 1000 + run;
+        lock(&h.phone).seed = run;
+        let mut plug: Option<Plug> = None;
+        let mut mac = MacSide::default();
+        for step in 0..80 {
+            let what = format!("run {run}, step {step}");
+            // the USB source finds a phone again that the engine gave up
+            if plug.as_ref().is_some_and(|p| p.to_host.as_ref().is_none_or(|t| t.is_closed())) {
+                plug = Some(h.attach());
+            }
+            let n = mix(&mut seed);
+            match n % 12 {
+                0..=2 => match plug.as_mut() {
+                    None => plug = Some(h.attach()),
+                    Some(p) => {
+                        p.unplug();
+                        plug = None;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let mut net = lock(&h.phone);
+                        net.gw_mac[5] = (n >> 8) as u8;
+                        if (n >> 16).is_multiple_of(4) {
+                            net.gw = Ipv4Addr::new(10, 136, (n >> 24) as u8, 61);
+                        }
+                    }
+                },
+                3 => lock(&h.phone).bad_per_mille = (n >> 8) % 500,
+                4 => lock(&h.phone).takes_no_data = (n >> 8).is_multiple_of(3),
+                5 => lock(&h.phone).answer_dhcp = !(n >> 8).is_multiple_of(3),
+                6 => lock(&h.phone).answer_arp = !(n >> 8).is_multiple_of(3),
+                7 => {
+                    if let Some(t) = plug.as_ref().and_then(|p| p.to_host.as_ref()) {
+                        let _ = t.send((0..n % 300).map(|i| (n >> (i % 57)) as u8).collect());
+                    }
+                }
+                8 => drop(h.host_in.send(vec![vec![0xAA; 60 + (n >> 8) as usize % 1400]; 1 + (n >> 20) as usize % 30])),
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis([0, 20, 300, 2_000, 9_000, 45_000][(n >> 32) as usize % 6])).await;
+            mac.take(&mut h, &what);
+        }
+        // from now on a phone that behaves
+        {
+            let mut n = lock(&h.phone);
+            (n.bad_per_mille, n.takes_no_data, n.answer_dhcp, n.answer_arp) = (0, false, true, true);
+        }
+        for _ in 0..400 {
+            if plug.as_ref().is_none_or(|p| p.to_host.as_ref().is_none_or(|t| t.is_closed())) {
+                plug = Some(h.attach());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        mac.take(&mut h, "end");
+        let (gw, gw_mac) = {
+            let n = lock(&h.phone);
+            (n.gw, n.gw_mac)
+        };
+        assert_eq!(mac.net.map(|(_, g)| g), Some(gw), "run {run}: not on the phone's network; phone: {:?}", h.dhcp_log().iter().rev().take(6).collect::<Vec<_>>());
+        assert!(!mac.holding, "run {run}: still held");
+        assert_eq!(mac.cached, Some(gw_mac), "run {run}: the Mac sends to an old hardware address");
+        let mark = vec![0x5A; 77];
+        h.host_in.send(vec![mark.clone()]).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(lock(&h.phone).host_frames.contains(&mark), "run {run}: nothing reaches the phone");
+        let mut t = Vec::new();
+        rndis::push_packet(&mut t, &[0xA5; 78], 16384).unwrap();
+        plug.as_ref().unwrap().inject_raw(t);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(h.host_out.0.lock().unwrap().iter().any(|f| f == &[0xA5; 78]), "run {run}: nothing reaches the Mac");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_bad_cable_heals_by_itself_even() {
+    bad_cables(0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn any_bad_cable_heals_by_itself_odd() {
+    bad_cables(1).await;
+}
+
+/// While the pause runs nobody looks at USB, so a phone that was just replugged waits for its end.
+#[test]
+fn the_pause_after_a_stuck_phone_stays_short() {
+    assert_eq!([0, 1, 2].map(stuck_pause), [Duration::ZERO; 3]);
+    for n in 3..50 {
+        assert!((Duration::from_secs(1)..=Duration::from_secs(5)).contains(&stuck_pause(n)), "{n}: {:?}", stuck_pause(n));
+    }
+}
+
+/// The owner of the engine is gone without having said "stop": the engine ends and lets go of the phone.
+#[tokio::test(start_paused = true)]
+async fn the_engine_ends_with_its_owner() {
+    for plugged in [false, true] {
+        let mut h = start();
+        let plug = plugged.then(|| h.attach());
+        if plugged {
+            h.report().await; // Up
+        }
+        let Harness { mut reports, _shutdown, src, .. } = h;
+        drop(_shutdown);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async { while reports.recv().await.is_some() {} }).await;
+        assert!(ended.is_ok() && src.is_closed(), "still running (plugged: {plugged})");
+        assert!(plug.is_none_or(|p| p.to_host.unwrap().is_closed()), "phone still held");
+    }
 }

@@ -190,10 +190,10 @@ extern "C" fn on_power_source(c: *mut c_void) {
     }
 }
 
-fn on_store(_store: SCDynamicStore, changed: CFArray<CFString>, info: &mut (mpsc::Sender<PlatformEvent>, Vec<String>)) {
+fn on_store(_store: SCDynamicStore, changed: CFArray<CFString>, info: &mut (mpsc::Sender<PlatformEvent>, Vec<String>, String)) {
     let mut sent: Vec<PlatformEvent> = Vec::new();
     for key in changed.iter() {
-        if let Some(e) = events::classify_store_key(&key.to_string(), &info.1)
+        if let Some(e) = events::classify_store_key(&key.to_string(), &info.1, &info.2)
             && !sent.contains(&e)
         {
             let _ = info.0.try_send(e.clone());
@@ -235,14 +235,27 @@ pub fn battery() -> (Option<u8>, bool) {
 
 /// Current thermal pressure level (0 nominal … 4 sleeping); 0 if unavailable.
 pub fn thermal_level() -> u64 {
-    let Ok(name) = CString::new(events::THERMAL_NOTIFY_NAME) else { return 0 };
-    let mut tok = 0i32;
-    let mut state = 0u64;
-    // SAFETY: valid C string and out pointers; a check token is cheap and reused by libnotify.
-    unsafe {
-        if notify_register_check(name.as_ptr(), &mut tok) != 0 || notify_get_state(tok, &mut state) != 0 {
-            return 0;
+    // One registration for the life of the process: notifyd limits them per process, and past that limit this would
+    // read 0 (cool) for ever. Only a working one is kept.
+    static TOKEN: Mutex<Option<i32>> = Mutex::new(None);
+    let mut token = TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tok = match *token {
+        Some(t) => t,
+        None => {
+            let Ok(name) = CString::new(events::THERMAL_NOTIFY_NAME) else { return 0 };
+            let mut t = 0i32;
+            // SAFETY: valid C string and out pointer.
+            if unsafe { notify_register_check(name.as_ptr(), &mut t) } != 0 {
+                return 0;
+            }
+            *token.insert(t)
         }
+    };
+    let mut state = 0u64;
+    // SAFETY: a token from a successful registration, and a valid out pointer.
+    if unsafe { notify_get_state(tok, &mut state) } != 0 {
+        *token = None; // register again next time
+        return 0;
     }
     state
 }
@@ -283,11 +296,11 @@ pub fn user_idle() -> Option<std::time::Duration> {
 
 /// Start every watcher. Returns the sleep-ack handle (for `ack_sleep`). The threads live for the process; if the
 /// receiver is dropped, callbacks keep running but their sends fail (harmless).
-pub fn start(tx: mpsc::Sender<PlatformEvent>, wired: Vec<String>) -> Arc<SleepAck> {
+pub fn start(tx: mpsc::Sender<PlatformEvent>, wired: Vec<String>, wifi: String) -> Arc<SleepAck> {
     let ack = Arc::new(SleepAck::default());
     let ack2 = Arc::clone(&ack);
     let tx_thermal = tx.clone();
-    let spawned = std::thread::Builder::new().name("lanloom-watch".into()).spawn(move || run_loop_thread(tx, wired, ack2));
+    let spawned = std::thread::Builder::new().name("lanloom-watch".into()).spawn(move || run_loop_thread(tx, wired, wifi, ack2));
     if let Err(e) = spawned {
         tracing::error!("watcher thread: {e}");
     }
@@ -297,15 +310,15 @@ pub fn start(tx: mpsc::Sender<PlatformEvent>, wired: Vec<String>) -> Arc<SleepAc
     ack
 }
 
-fn run_loop_thread(tx: mpsc::Sender<PlatformEvent>, wired: Vec<String>, ack: Arc<SleepAck>) {
+fn run_loop_thread(tx: mpsc::Sender<PlatformEvent>, wired: Vec<String>, wifi: String, ack: Arc<SleepAck>) {
     let rl = CFRunLoop::get_current();
     // SAFETY: the mode constant is a static CFString.
     let mode = unsafe { kCFRunLoopCommonModes };
 
     // 1. dynamic store
-    let patterns = events::store_patterns(&wired);
+    let patterns = events::store_patterns(&wired, &wifi);
     let store = SCDynamicStoreBuilder::new("lanloom-watch")
-        .callback_context(SCDynamicStoreCallBackContext { callout: on_store, info: (tx.clone(), wired) })
+        .callback_context(SCDynamicStoreCallBackContext { callout: on_store, info: (tx.clone(), wired, wifi) })
         .build();
     let keys: Vec<CFString> = events::STORE_KEYS.iter().map(|k| CFString::new(k)).collect();
     let pats: Vec<CFString> = patterns.iter().map(|p| CFString::new(p)).collect();

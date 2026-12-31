@@ -124,7 +124,8 @@ pub struct Supervisor<B: PlatformBackend, D: DataPlane> {
     /// `lan.bridge` was empty in the config: follow Internet Sharing's live bridge and subnet.
     auto_bridge: bool,
     uplink: Option<UplinkToken>,
-    awake: Option<AwakeToken>,
+    /// Normally one; more only while giving one back fails.
+    awake: Vec<AwakeToken>,
     dns_port: u16,
     last: Option<Plan>,
     seq: u64,
@@ -147,6 +148,11 @@ pub struct Supervisor<B: PlatformBackend, D: DataPlane> {
     sharing_kick: SharingKick,
     /// The broker is stopping (full teardown): never put the Mac to sleep then.
     shutting_down: bool,
+    /// Wired ports of the settings that turned out to have a router behind them. Never joined to the hotspot's network
+    /// again, also while the router is silent (a power cut), until the ports are set anew.
+    routed: std::collections::BTreeSet<String>,
+    /// The number of the interface the hotspot's traffic goes out of, when the rules were loaded: they name it.
+    rules_index: Option<u32>,
 }
 
 impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
@@ -166,7 +172,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             link_serial: None,
             auto_bridge,
             uplink: None,
-            awake: None,
+            awake: Vec::new(),
             dns_port: 53,
             last: None,
             seq: 0,
@@ -183,6 +189,8 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             last_repair: std::collections::HashMap::new(),
             sharing_kick: SharingKick::default(),
             shutting_down: false,
+            routed: Default::default(),
+            rules_index: None,
         }
     }
 
@@ -191,6 +199,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         self.shutting_down = true;
         self.desired.run = false;
         self.desired.mac_online = false;
+        self.desired.standby = false;
         self.desired.lid_mode = false;
         self.desired.keep_awake = false;
     }
@@ -305,6 +314,9 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
     pub fn after_wake(&mut self) {
         self.deep_check = true;
         self.reassert = true;
+        // Internet Sharing goes through its own restart at every wake. Restarts counted before the sleep say nothing
+        // about it now, and a wait begun then must not end (or go on) by them: grace first, then one try.
+        self.sharing_kick = SharingKick { hold: self.sharing_kick.hold, ..SharingKick::default() };
     }
 
     /// User "Repair" (menu): re-run the matching start steps from scratch.
@@ -428,6 +440,11 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         if self.observed.lan_cidrs.is_empty() { self.cfg.nat_cidrs() } else { self.observed.lan_cidrs.clone() }
     }
 
+    /// Wired ports of the settings with a router behind them (kept out of the hotspot's network).
+    pub fn routed_ports(&self) -> &std::collections::BTreeSet<String> {
+        &self.routed
+    }
+
     /// Devices the LAN bridge saw on the last pass.
     pub fn lan_clients(&self) -> &[platform::LanClient] {
         &self.lan_clients
@@ -452,13 +469,18 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         Err(if phones.is_empty() { NoPhone::Absent } else { NoPhone::TetheringOff })
     }
 
-    /// No link is open but a usable phone is on USB now (it was just plugged in, or tethering was just switched
-    /// on): a pass should open it. There is no USB hot-plug event, so the broker asks this every few seconds.
+    /// No link is open, or the one that is has lost its phone, but a usable phone is on USB now (it was just plugged in,
+    /// or tethering was just switched on): a pass should open it. There is no USB hot-plug event, so the broker asks
+    /// this every few seconds.
     pub fn phone_waiting(&self) -> bool {
-        if !(self.desired.run || self.desired.mac_online) || self.link.is_some() {
+        if !(self.desired.run || self.desired.mac_online) {
             return false;
         }
         let serial = &self.cfg.phone.usb_serial;
+        if let Some(l) = &self.link {
+            let lost = matches!(*l.state().borrow(), PhoneLinkState::Absent | PhoneLinkState::TetheringOff | PhoneLinkState::InUse { .. });
+            return serial.is_empty() && lost && self.choose_phone().is_ok_and(|s| self.link_serial.as_ref() != Some(&s));
+        }
         if serial.is_empty() {
             return self.choose_phone().is_ok();
         }
@@ -476,23 +498,79 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         if !self.auto_bridge {
             return;
         }
-        if let Some((name, ip, prefix)) = self.backend.lan_bridges().into_iter().next()
-            && (self.cfg.lan.bridge != name || self.cfg.lan.primary_cidr != (ip, prefix))
-        {
-            tracing::info!("hotspot LAN: {name} {ip}/{prefix}");
-            self.cfg.lan.bridge = name;
-            self.cfg.lan.primary_cidr = (ip, prefix);
-            self.cfg.dns.listen = ip;
+        match self.backend.lan_bridges().into_iter().next() {
+            Some((name, ip, prefix)) if self.cfg.lan.bridge != name || self.cfg.lan.primary_cidr != (ip, prefix) => {
+                tracing::info!("hotspot LAN: {name} {ip}/{prefix}");
+                self.cfg.lan.bridge = name;
+                self.cfg.lan.primary_cidr = (ip, prefix);
+                self.cfg.dns.listen = ip;
+            }
+            Some(_) => {}
+            // Not up yet, and a virtual machine has the name we would expect: our rules and ports must not go to its
+            // network. The next free name is the one macOS will give.
+            None if self.backend.foreign_bridge(&self.cfg.lan.bridge) => {
+                if let Some(free) = (100..200).map(|n| format!("bridge{n}")).find(|b| !self.backend.foreign_bridge(b)) {
+                    tracing::info!("{} belongs to a virtual machine: expecting the hotspot on {free}", self.cfg.lan.bridge);
+                    self.cfg.lan.bridge = free;
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Find the wired ports of the settings that have a router behind them.
+    fn note_routed_ports(&mut self) {
+        self.observed.ethernet = self.backend.ethernet_uplinks();
+        for e in &self.observed.ethernet {
+            if self.cfg.lan.wired.iter().any(|w| w.ifname == e.ifname) && self.routed.insert(e.ifname.clone()) {
+                tracing::warn!("{} has a router behind it: kept out of the hotspot's network", e.ifname);
+            }
+        }
+    }
+
+    /// The hotspot's network as set up, without ports that lead to a router: joined, its devices would get addresses
+    /// from the Mac, and the hotspot's from the router.
+    fn lan_spec(&self) -> platform::LanSpec {
+        let mut s = self.cfg.lan_spec();
+        s.wired_members.retain(|m| !self.routed.contains(&m.ifname));
+        s
+    }
+
+    /// A port with a router behind it is part of the hotspot's network now (the cable was moved): take it out. Every pass
+    /// until it is.
+    async fn take_out_routed_ports(&mut self) {
+        let mut spec = self.cfg.lan_spec();
+        spec.wired_members.retain(|m| {
+            self.routed.contains(&m.ifname) && self.lan.as_ref().is_some_and(|l| l.members.contains(&m.ifname))
+        });
+        if spec.wired_members.is_empty() {
+            return;
+        }
+        if let Err(e) = self.backend.restore_wired_standalone(&spec).await {
+            tracing::warn!("taking a port to a router out of the hotspot's network: {e}");
+            return;
+        }
+        if let Some(l) = &mut self.lan {
+            l.members.retain(|m| !spec.wired_members.iter().any(|w| w.ifname == *m));
+        }
+        self.applied.wired = false; // the others: joined again, and the rules without this port
+        self.observed.firewall_stale = true;
     }
 
     /// Re-read facts the backend owns. Errors become faults, never panics.
     async fn refresh(&mut self, deep: bool) {
         self.follow_bridge();
+        self.note_routed_ports();
+        // an adapter plugged in again can have another number, and its old one may go to some other interface
+        if let Some(f) = self.applied.firewall.as_ref().filter(|f| !f.guard_only && !f.ext_ifname.is_empty())
+            && self.backend.interface_index(&f.ext_ifname) != self.rules_index
+        {
+            self.observed.firewall_stale = true;
+        }
         self.observed.lan_ifname = self.cfg.lan.bridge.clone();
         let mut cidrs = self.cfg.nat_cidrs();
         // "Own network" wired ports: NAT the port's live subnet (from its own address), not a hard-coded one.
-        for w in &self.cfg.lan.wired {
+        for w in self.cfg.lan.wired.iter().filter(|w| !self.routed.contains(&w.ifname)) {
             for (ip, p) in self.backend.interface_ipv4(&w.ifname) {
                 let net = (crate::config::network(ip, p), p);
                 if !cidrs.contains(&net) {
@@ -545,7 +623,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             self.on_dataplane_exit();
         }
         if self.applied.carrier {
-            match self.backend.lan_status(&self.cfg.lan_spec()).await {
+            match self.backend.lan_status(&self.lan_spec()).await {
                 Ok(s) => {
                     let wired = self
                         .cfg
@@ -575,6 +653,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                     }
                     self.observed.carrier = Some(s.upstream_carrier);
                     self.track_sharing_stall(stalled);
+                    self.take_out_routed_ports().await;
                 }
                 Err(e) => tracing::warn!("lan_status: {e}"),
             }
@@ -595,6 +674,11 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             tracing::warn!("IP forwarding was switched off by someone else (Internet Sharing toggled?): re-enabling");
         }
         self.observed.forwarding_reset = reset;
+    }
+
+    /// The data plane ended by itself since the last pass (hotspot devices have no DNS until a pass restarts it).
+    pub fn dataplane_died(&mut self) -> bool {
+        (self.applied.dns || self.applied.dataplane) && !self.dataplane.alive()
     }
 
     /// The data plane died (crash, OOM, killed): DNS and — for `Dataplane` placement — the link engine are gone.
@@ -698,19 +782,25 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                 self.applied.recovered = true;
             }
             Action::EnsureCarrier => {
+                self.applied.tried.carrier = true;
                 let t = b.ensure_carrier(&self.cfg.carrier_spec()).await?;
                 self.observed.sharing_needs_reselect = t.outcome == platform::CarrierOutcome::Recreated;
                 self.applied.carrier = true;
             }
             Action::AttachWired => {
                 // No "own network" ports configured: nothing to attach (and no errors while Sharing is off).
-                if !self.cfg.lan.wired.is_empty() {
-                    b.attach_wired(&self.cfg.lan_spec()).await?;
+                let spec = self.lan_spec();
+                if !spec.wired_members.is_empty() {
+                    self.applied.tried.wired = true;
+                    b.attach_wired(&spec).await?;
                 }
                 self.applied.wired = true;
             }
             Action::SetForwarding(on) => {
+                self.applied.tried.forwarding = true;
+                self.applied.forwarding = false;
                 b.set_ip_forwarding(*on).await?;
+                self.applied.tried.forwarding = *on;
                 self.applied.forwarding = *on;
             }
             Action::OpenPhoneLink => {
@@ -732,10 +822,11 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             Action::ClosePhoneLink => {
                 self.link_gen += 1;
                 self.link_serial = None;
+                // closed or not, the link is gone from here: a later pass must open a new one, not wait for this one
+                self.applied.phone_link = false;
                 if let Some(l) = self.link.take() {
                     b.close_phone_link(l).await?;
                 }
-                self.applied.phone_link = false;
             }
             Action::StartDns => {
                 if let Some(t) = self.dataplane_retry_at() {
@@ -760,6 +851,9 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                 }
                 self.applied.dataplane = o.running;
                 if let Some(port) = o.dns_port.filter(|_| self.desired.run) {
+                    if self.dns_port != port && self.applied.firewall.is_some() {
+                        self.observed.firewall_stale = true; // the rules redirect port 53 to the old port
+                    }
                     self.dns_port = port;
                     self.observed.dns_error = None;
                     self.applied.dns = true;
@@ -810,14 +904,18 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                     dns,
                     make_primary: true,
                 };
+                self.applied.tried.uplink = true;
                 self.uplink = Some(b.install_uplink(&spec).await?);
                 self.applied.uplink = Some(k.clone());
             }
             Action::RemoveUplink => {
-                if let Some(t) = self.uplink.take() {
-                    b.remove_uplink(t).await?;
-                }
+                // (no token: an attempt that reported a failure. There is only ever one uplink.)
                 self.applied.uplink = None;
+                if self.applied.tried.uplink {
+                    b.remove_uplink(self.uplink.unwrap_or(UplinkToken(0))).await?;
+                }
+                self.uplink = None;
+                self.applied.tried.uplink = false;
             }
             Action::ApplyFirewall(k) => {
                 let redirect = (self.dns_port != 53)
@@ -839,32 +937,48 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                         uplink_guard: None,
                     }
                 };
-                b.apply_firewall(&plan).await?;
+                self.rules_index = b.interface_index(&k.ext_ifname);
+                self.applied.tried.firewall = true;
+                if let Err(e) = b.apply_firewall(&plan).await {
+                    // also when re-loading rules that `applied` already counts as loaded: the next pass tries again
+                    self.observed.firewall_stale = true;
+                    return Err(e);
+                }
+                self.observed.firewall_stale = false;
                 self.observed.firewall_intact = true;
                 self.applied.firewall = Some(k.clone());
             }
             Action::ClearFirewall => {
-                b.clear_firewall().await?;
                 self.applied.firewall = None;
+                b.clear_firewall().await?;
+                self.applied.tried.firewall = false;
+                self.observed.firewall_stale = false;
             }
-            Action::RepairLan(r) => b.repair_lan(&self.cfg.lan_spec(), r.clone()).await?,
+            Action::RepairLan(r) => b.repair_lan(&self.lan_spec(), r.clone()).await?,
             Action::HoldAwake => {
-                self.awake = Some(b.hold_awake("lanloom routing")?);
+                self.applied.tried.awake = true;
+                let new = b.hold_awake("lanloom routing")?;
+                self.awake.retain(|old| b.release_awake(*old).is_err()); // (left by a release that failed)
+                self.awake.push(new);
                 self.applied.awake = true;
             }
             Action::ReleaseAwake => {
-                if let Some(t) = self.awake.take() {
-                    b.release_awake(t)?;
-                }
                 self.applied.awake = false;
+                while let Some(t) = self.awake.last() {
+                    b.release_awake(*t)?; // failed: still held, the next pass tries again
+                    self.awake.pop();
+                }
+                self.applied.tried.awake = false;
             }
             Action::EnableLid => {
+                self.applied.tried.lid_mode = true;
                 b.enable_lid_mode(&LidModeSpec { cutoff_percent: self.cfg.power.lid_cutoff_percent }).await?;
                 self.applied.lid_mode = true;
             }
             Action::DisableLid => {
-                b.disable_lid_mode().await?;
                 self.applied.lid_mode = false;
+                b.disable_lid_mode().await?;
+                self.applied.tried.lid_mode = false;
                 // Nothing keeps it awake any more: a Mac whose lid is already closed would stay awake until it is
                 // opened (macOS does not re-check a closed lid). Never while the broker shuts down (a restart or
                 // shutdown is under way then).
@@ -901,12 +1015,14 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
                 self.applied.airdrop_paused = false;
             }
             Action::RestoreWired => {
-                b.restore_wired_standalone(&self.cfg.lan_spec()).await?;
                 self.applied.wired = false;
+                b.restore_wired_standalone(&self.cfg.lan_spec()).await?;
+                self.applied.tried.wired = false;
             }
             Action::DisableCarrier => {
-                b.disable_carrier(&self.cfg.carrier_spec()).await?;
                 self.applied.carrier = false;
+                b.disable_carrier(&self.cfg.carrier_spec()).await?;
+                self.applied.tried.carrier = false;
             }
         }
         Ok(())
@@ -922,7 +1038,7 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
     /// Apply Settings: phone change reopens the link; DNS changes go to the forwarder live and the Mac's resolver
     /// list is re-published; the rest is read from the config on every pass.
     pub async fn apply_settings(&mut self, s: &crate::settings::Settings, changes: crate::settings::Changes) {
-        if changes.wired && self.applied.wired && !self.cfg.lan.wired.is_empty() {
+        if changes.wired && (self.applied.wired || self.applied.tried.wired) && !self.cfg.lan.wired.is_empty() {
             // take the old ports out of the bridge first; the next pass attaches the new set
             if let Err(e) = self.backend.restore_wired_standalone(&self.cfg.lan_spec()).await {
                 tracing::warn!("settings: restoring the old wired ports: {e}");
@@ -930,6 +1046,8 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
         }
         if changes.wired {
             self.applied.wired = false;
+            self.observed.firewall_stale = true; // the rules name the ports
+            self.routed.clear(); // the next pass looks again before it joins anything
         }
         s.apply_to(&mut self.cfg);
         // (local names are merged with the automatic ones and pushed by the broker core)
@@ -995,9 +1113,11 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             active_source: if self.applied.uplink.is_some() {
                 Some("phone".into())
             } else {
-                self.applied.firewall.as_ref().and_then(|f| {
+                self.applied.firewall.as_ref().filter(|f| !f.ext_ifname.is_empty()).and_then(|f| {
                     if self.observed.wifi.as_ref().is_some_and(|w| w.ifname == f.ext_ifname) {
                         Some("wifi".into())
+                    } else if self.observed.ethernet.iter().any(|e| e.ifname == f.ext_ifname) {
+                        Some("ethernet".into())
                     } else if matches!(self.observed.phone, PhoneLinkState::Up { .. } | PhoneLinkState::Holding { .. }) {
                         Some("phone".into()) // VPN owns the Mac's route; shared traffic still goes out the phone
                     } else {
@@ -1022,11 +1142,13 @@ impl<B: PlatformBackend, D: DataPlane> Supervisor<B, D> {
             hotspot: None,       // filled by the broker core
             traffic: None,       // filled by the broker core (meter)
             notices: Vec::new(), // filled by the broker core (notifier)
+            waiting_for_source: false, // filled by the broker core
             engine_placement: Some(self.cfg.phone.engine_placement),
             settings: None,      // filled by the broker core
             phones: Vec::new(),  // filled by the broker core
             ethernet_ports: Vec::new(), // filled by the broker core
             phone_name: None,           // filled by the broker core
+            backup: Default::default(), // filled by the broker core
         }
     }
 }

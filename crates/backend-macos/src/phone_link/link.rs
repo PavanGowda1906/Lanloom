@@ -5,7 +5,10 @@
 //! - same phone back → gratuitous ARP + `who-has <cached gw>` **on the wire**; a reply within
 //!   `verify_timeout` → `Up` (+ `GatewayMac` so the broker refreshes the Mac's ARP entry via AF_ROUTE) and a
 //!   background INIT-REBOOT confirm; no reply → full DHCP (new subnet after a phone reboot) → `Up{readdressed}`;
-//! - grace expires → `Down`.
+//! - the phone's gateway MAC is new after every USB session: reported on the DHCP path too (live 2026-12-11: 22 min of
+//!   silence because only the ARP path did);
+//! - grace expires → `Down`. The grace runs from the *first* drop until the link is up again, so a phone that is back
+//!   but gives no lease, or keeps dropping, cannot hold a dead address forever. With the phone attached DHCP goes on.
 //!
 //! Time is a monotonic `Duration` from the caller.
 
@@ -16,6 +19,14 @@ use serde::{Deserialize, Serialize};
 
 use super::dhcp::{DhcpClient, DhcpEvent, Lease};
 use super::wire::{self, Mac};
+
+/// A phone that comes back near the end of the hold still gets this long to answer before the address is given up.
+const REATTACH_MIN: Duration = Duration::from_secs(10);
+
+/// The gateway's hardware address may change this often in `MAC_WINDOW` (each change is a root command on the Mac). It
+/// changes once per USB session; anything faster is a phone gone wrong.
+const MAC_CHANGES: u32 = 5;
+const MAC_WINDOW: Duration = Duration::from_secs(10);
 
 /// Engine → broker reports (serialised over the control socket when the engine runs in the data plane).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,11 +74,26 @@ pub struct Link {
     current: Option<Lease>,
     phase: Phase,
     gw_mac: Option<Mac>,
+    /// Changes of `gw_mac` passed on since then.
+    mac_changes: (Duration, u32),
+    /// Since when `current` has been unconfirmed (first USB drop); None while the link is up or has no address.
+    held_since: Option<Duration>,
+    /// Last USB (re)attach.
+    usb_up_at: Duration,
 }
 
 impl Link {
     pub fn new(cfg: LinkConfig) -> Self {
-        Self { cfg, dhcp: DhcpClient::new(cfg.host_mac), current: None, phase: Phase::NoDevice, gw_mac: None }
+        Self {
+            cfg,
+            dhcp: DhcpClient::new(cfg.host_mac),
+            current: None,
+            phase: Phase::NoDevice,
+            gw_mac: None,
+            mac_changes: (Duration::ZERO, 0),
+            held_since: None,
+            usb_up_at: Duration::ZERO,
+        }
     }
 
     pub fn phase(&self) -> &Phase {
@@ -85,6 +111,7 @@ impl Link {
     /// RNDIS initialised on a (re)attached phone.
     pub fn usb_up(&mut self, now: Duration) -> Vec<LinkOut> {
         self.gw_mac = None;
+        self.usb_up_at = now;
         match &self.current {
             Some(l) if matches!(self.phase, Phase::Holding { .. } | Phase::NoDevice) => {
                 let (ip, gw) = (l.addr, l.gateway);
@@ -104,11 +131,13 @@ impl Link {
     /// USB transport gone (adbd restart, tethering toggle, cable, sleep).
     pub fn usb_down(&mut self, now: Duration) -> Vec<LinkOut> {
         if self.current.is_some() {
-            if !matches!(self.phase, Phase::Holding { .. }) {
-                self.phase = Phase::Holding { since: now };
-                return vec![LinkOut::Report(LinkReport::Holding)];
-            }
-            vec![]
+            let first = self.held_since.is_none();
+            self.phase = Phase::Holding { since: *self.held_since.get_or_insert(now) };
+            let mut out = if first { vec![LinkOut::Report(LinkReport::Holding)] } else { vec![] };
+            // A phone that comes back at once and drops again and again: the end of the hold must not depend on a tick
+            // falling into one of the short gaps.
+            out.extend(self.tick(now));
+            out
         } else {
             self.phase = Phase::NoDevice;
             vec![]
@@ -123,14 +152,19 @@ impl Link {
                 && let Some(l) = &self.current
                 && a.sender_ip == l.gateway
             {
-                let first = self.gw_mac != Some(a.sender_mac);
-                self.gw_mac = Some(a.sender_mac);
-                if first {
+                if now.saturating_sub(self.mac_changes.0) >= MAC_WINDOW {
+                    self.mac_changes = (now, 0);
+                }
+                let verifying = matches!(self.phase, Phase::Verifying { .. });
+                if self.gw_mac != Some(a.sender_mac) && (verifying || self.mac_changes.1 < MAC_CHANGES) {
+                    self.gw_mac = Some(a.sender_mac);
+                    self.mac_changes.1 += 1;
                     out.push(LinkOut::Report(LinkReport::GatewayMac { gateway: l.gateway, mac: a.sender_mac }));
                 }
-                if matches!(self.phase, Phase::Verifying { .. }) {
+                if verifying {
                     let l = l.clone();
                     self.phase = Phase::Up;
+                    self.held_since = None;
                     out.push(LinkOut::Report(up_report(&l, false)));
                     // Confirm the lease in the background (the phone's DHCP server restarted with tethering).
                     out.extend(Self::frames(self.dhcp.init_reboot(l.addr, now).frames));
@@ -163,10 +197,23 @@ impl Link {
                     c.addr != l.addr || c.gateway != l.gateway || c.prefix != l.prefix || c.dns != l.dns
                 });
                 let was_up = self.phase == Phase::Up;
+                // Same gateway address over a new USB session: the Mac still has its old MAC cached.
+                let stale_mac = !was_up
+                    && self.current.as_ref().is_some_and(|c| c.gateway == l.gateway)
+                    && self.gw_mac != Some(l.server_mac);
                 self.current = Some(l.clone());
                 self.phase = Phase::Up;
+                self.held_since = None;
                 if changed || !was_up {
-                    vec![LinkOut::Report(up_report(&l, readdressed))]
+                    let mut out = Vec::new();
+                    if stale_mac {
+                        if l.server == l.gateway {
+                            self.gw_mac = Some(l.server_mac);
+                        }
+                        out.push(LinkOut::Report(LinkReport::GatewayMac { gateway: l.gateway, mac: l.server_mac }));
+                    }
+                    out.push(LinkOut::Report(up_report(&l, readdressed)));
+                    out
                 } else {
                     vec![] // renewal / confirm of the same lease: nothing to tell the broker
                 }
@@ -174,6 +221,7 @@ impl Link {
             DhcpEvent::Lost => {
                 // Address no longer valid; the DHCP client is already rediscovering.
                 self.current = None;
+                self.held_since = None;
                 self.phase = Phase::Acquiring;
                 vec![LinkOut::Report(LinkReport::Down)]
             }
@@ -182,13 +230,24 @@ impl Link {
 
     pub fn tick(&mut self, now: Duration) -> Vec<LinkOut> {
         let mut out = Vec::new();
-        match self.phase {
-            Phase::Holding { since } if now >= since + self.cfg.hold_grace => {
+        if let Some(since) = self.held_since {
+            let attached = !matches!(self.phase, Phase::Holding { .. } | Phase::NoDevice);
+            let until = since + self.cfg.hold_grace;
+            let until = if attached { until.max(self.usb_up_at + REATTACH_MIN) } else { until };
+            if now >= until {
                 self.current = None;
-                self.phase = Phase::NoDevice;
-                self.dhcp = DhcpClient::new(self.cfg.host_mac);
-                return vec![LinkOut::Report(LinkReport::Down)];
+                self.held_since = None;
+                out.push(LinkOut::Report(LinkReport::Down));
+                if attached {
+                    self.phase = Phase::Acquiring; // the phone is there: DHCP keeps asking below
+                } else {
+                    self.phase = Phase::NoDevice;
+                    self.dhcp = DhcpClient::new(self.cfg.host_mac);
+                    return out;
+                }
             }
+        }
+        match self.phase {
             Phase::Holding { .. } | Phase::NoDevice => return out, // no USB: nothing can be sent
             Phase::Verifying { deadline } if now >= deadline => {
                 // Cached gateway silent: phone rebooted / new subnet → full DHCP, keep `current` for re-address.
@@ -284,6 +343,30 @@ mod tests {
         assert_eq!(l.phase(), &Phase::Up);
     }
 
+    /// A gateway that changes its hardware address without end is passed on a few times, not each time. That must cost
+    /// neither the address it ends up with nor a quick way back up after a blink in the middle of it.
+    #[test]
+    fn a_flood_of_gateway_macs_is_limited_and_a_blink_still_recovers_at_once() {
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        let mut passed_on = 0;
+        for i in 0..200u8 {
+            passed_on += reports(&l.on_frame(&arp_reply(GW, [2, 0, 0, 0, 1, i]), ms(100 + u64::from(i)))).len();
+        }
+        assert_eq!(passed_on, MAC_CHANGES as usize);
+        l.usb_down(ms(400));
+        l.usb_up(ms(500));
+        let new = [2, 0, 0, 0, 2, 0];
+        let out = reports(&l.on_frame(&arp_reply(GW, new), ms(510)));
+        assert!(matches!(out[..], [LinkReport::GatewayMac { mac, .. }, LinkReport::Up { .. }] if mac == new), "{out:?}");
+        // the last address of a flood gets through once it is over
+        for i in 0..50u8 {
+            l.on_frame(&arp_reply(GW, [2, 0, 0, 0, 3, i]), ms(600 + u64::from(i)));
+        }
+        let out = reports(&l.on_frame(&arp_reply(GW, [2, 0, 0, 0, 3, 49]), ms(20_000)));
+        assert_eq!(out, vec![LinkReport::GatewayMac { gateway: GW, mac: [2, 0, 0, 0, 3, 49] }]);
+    }
+
     #[test]
     fn blink_with_new_gateway_mac_verifies_by_arp_without_dhcp() {
         let mut l = Link::new(cfg());
@@ -341,6 +424,101 @@ mod tests {
         // next attach is a fresh DISCOVER, not a verify
         let f = phone_frames(&l.usb_up(ms(40_000)));
         assert_eq!(dhcp_of(&f[0]).kind(), Some(DhcpType::Discover));
+    }
+
+    #[test]
+    fn same_lease_by_dhcp_after_a_drop_still_refreshes_the_gateway_mac() {
+        // Live 2026-12-11 02:32: the phone was back within the hold, but its gateway answered the ARP check too late;
+        // DHCP then gave the same address. Without the new MAC the Mac kept sending to the old one for 22 minutes.
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        l.usb_down(ms(1000));
+        l.usb_up(ms(1600));
+        let new_mac = [0x82, 0xae, 0xc1, 0x4a, 0xb7, 0x18];
+        let d = phone_frames(&l.tick(ms(2100)));
+        let req = phone_frames(&l.on_frame(&server_frame(DhcpType::Offer, dhcp_of(&d[0]).xid, IP, GW, new_mac), ms(2110)));
+        let out = l.on_frame(&server_frame(DhcpType::Ack, dhcp_of(&req[0]).xid, IP, GW, new_mac), ms(2120));
+        assert_eq!(
+            reports(&out),
+            vec![
+                LinkReport::GatewayMac { gateway: GW, mac: new_mac },
+                LinkReport::Up { addr: IP, prefix: 24, gateway: GW, dns: vec![GW], readdressed: false },
+            ]
+        );
+        // the late ARP answer from the same MAC changes nothing any more
+        assert!(reports(&l.on_frame(&arp_reply(GW, new_mac), ms(2300))).is_empty());
+    }
+
+    #[test]
+    fn a_phone_that_is_back_but_hands_out_no_lease_does_not_hold_forever() {
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        assert_eq!(reports(&l.usb_down(ms(1000))), vec![LinkReport::Holding]);
+        l.usb_up(ms(5000));
+        let mut all = Vec::new();
+        for t in (5050..=60_000).step_by(50) {
+            all.extend(l.tick(ms(t)).into_iter().map(|o| (t, o)));
+        }
+        let downs: Vec<_> = all.iter().filter(|(_, o)| matches!(o, LinkOut::Report(_))).collect();
+        assert_eq!(downs, vec![&(31_000, LinkOut::Report(LinkReport::Down))], "one Down, 30 s after the drop");
+        assert!(l.current().is_none());
+        let last = all.iter().rev().find_map(|(t, o)| if let LinkOut::ToPhone(f) = o { Some((*t, f.clone())) } else { None });
+        let (t, f) = last.unwrap();
+        assert!(t > 45_000 && dhcp_of(&f).kind() == Some(DhcpType::Discover), "still asking for an address at {t} ms");
+        // the phone's DHCP server wakes up: straight to Up
+        let xid = dhcp_of(&f).xid;
+        let req = phone_frames(&l.on_frame(&server_frame(DhcpType::Offer, xid, IP, GW, GW_MAC), ms(60_010)));
+        let out = l.on_frame(&server_frame(DhcpType::Ack, dhcp_of(&req[0]).xid, IP, GW, GW_MAC), ms(60_020));
+        assert!(matches!(reports(&out)[..], [LinkReport::Up { readdressed: false, .. }]));
+    }
+
+    #[test]
+    fn a_flapping_phone_keeps_the_first_hold_and_one_that_returns_late_gets_a_fair_try() {
+        // drops again and again without ever giving a lease: the hold still ends 30 s after the first drop
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        assert_eq!(reports(&l.usb_down(ms(1000))), vec![LinkReport::Holding]);
+        for k in 0..5u64 {
+            l.usb_up(ms(2000 + k * 5000));
+            assert!(reports(&l.usb_down(ms(4000 + k * 5000))).is_empty(), "already holding: not reported again");
+        }
+        assert!(reports(&l.tick(ms(30_950))).is_empty());
+        assert_eq!(reports(&l.tick(ms(31_000))), vec![LinkReport::Down]);
+        assert_eq!(l.phase(), &Phase::NoDevice);
+
+        // the same without a single tick in the gaps, and on and on: the drop itself ends the hold
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        l.usb_down(ms(1000));
+        let mut down_at = Vec::new();
+        for k in 1..12u64 {
+            l.usb_up(ms(1000 + k * 5000 - 4900));
+            if reports(&l.usb_down(ms(1000 + k * 5000))) == [LinkReport::Down] {
+                down_at.push(k * 5);
+            }
+        }
+        assert_eq!(down_at, [30], "s after the first drop, once");
+
+        // back 1 s before the grace ends: DHCP gets its 10 s before the address is given up
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        l.usb_down(ms(1000));
+        l.usb_up(ms(30_000));
+        for t in (30_050..40_000).step_by(50) {
+            assert!(reports(&l.tick(ms(t))).is_empty(), "gave up at {t} ms");
+        }
+        assert_eq!(reports(&l.tick(ms(40_000))), vec![LinkReport::Down]);
+
+        // a later drop, after a good lease, starts a new hold of its own
+        let mut l = Link::new(cfg());
+        bring_up(&mut l, GW, IP, GW_MAC, ms(0));
+        l.usb_down(ms(1000));
+        l.usb_up(ms(2000));
+        l.on_frame(&arp_reply(GW, GW_MAC), ms(2010));
+        assert_eq!(l.phase(), &Phase::Up);
+        assert_eq!(reports(&l.usb_down(ms(29_000))), vec![LinkReport::Holding]);
+        assert!(reports(&l.tick(ms(31_000))).is_empty());
+        assert_eq!(reports(&l.tick(ms(59_000))), vec![LinkReport::Down]);
     }
 
     #[test]

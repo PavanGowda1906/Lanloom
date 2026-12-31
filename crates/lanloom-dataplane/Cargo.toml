@@ -2,6 +2,7 @@
 name = "lanloom-dataplane"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Unprivileged data plane (uid nobody): DNS forwarder on passed sockets; optionally the phone-link engine."

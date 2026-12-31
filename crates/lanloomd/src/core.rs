@@ -6,6 +6,9 @@
 //! teardown disables TetherSource, which makes macOS stop Internet Sharing, so only the user may cause one. The lease
 //! now only decides which app instance may change settings.
 //!
+//! With Routing off, the power-cut backup (a setting, off by default) may run it for the length of a power cut; that
+//! is never written to the persisted `enabled`.
+//!
 //! Event-driven (M6): a reconcile pass runs on a state-changing IPC request, an OS event (debounced), a phone-link
 //! state change, the lease deadline, a data-plane restart deadline, wake, and a 60 s safety tick (pf intact, power
 //! sanity) — never on a fixed short poll. Heartbeats only refresh the lease.
@@ -16,9 +19,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use platform::{PlatformBackend, PlatformEvent, PowerEvent};
+use router_core::backup::{self, Backup};
+use router_core::follow::{self, Follow};
+use router_core::config::UplinkSource;
 use router_core::ipc::{ErrorCode, PROTOCOL_VERSION, Request, Response, Status};
 use router_core::lease::{ConnId, Lease, LeaseError};
-use router_core::lid::PowerFacts;
+use router_core::lid::{HeatFilter, PowerFacts};
 use router_core::supervisor::{DataPlane, Supervisor};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -46,9 +52,20 @@ pub struct Core<B: PlatformBackend, D: DataPlane> {
     last_activity: tokio::time::Instant,
     /// Facts the activity clock follows (edges reset it).
     was_run: bool,
+    /// When routing last started.
+    run_since: tokio::time::Instant,
     was_on_ac: Option<bool>,
     /// When a battery-powered Mac stops being kept awake (wakes the loop then).
     awake_deadline: Option<tokio::time::Instant>,
+    heat: HeatFilter,
+    backup: Backup,
+    /// Setting "Stop the hotspot without internet".
+    follow: Follow,
+    internet: router_core::internet::Internet,
+    /// `BACKUP_MARK` was last written then, with this content (`None`: there is none).
+    backup_marked: Option<(tokio::time::Instant, &'static str)>,
+    /// Wall clock at the last `WillSleep` (the monotonic clock stands still during sleep).
+    slept_at: Option<std::time::SystemTime>,
     state_dir: PathBuf,
     power: PowerFn,
     events: broadcast::Sender<Status>,
@@ -86,8 +103,19 @@ pub struct Core<B: PlatformBackend, D: DataPlane> {
 
 /// Live speed sampling period (counters only; no reconcile).
 pub const METER_TICK: Duration = Duration::from_secs(2);
+/// In the state dir while the power-cut backup shares, touched every so often: a broker that restarts goes on with it.
+const BACKUP_MARK: &str = "backup_active";
+/// Routing that started this recently counts as sharing for staying awake, whether the hotspot is up yet or not.
+const STARTING: Duration = Duration::from_secs(120);
+const BACKUP_MARK_EVERY: Duration = Duration::from_secs(30);
 /// Usage is saved at most this often (and at shutdown).
 const METER_SAVE_EVERY: u32 = 30;
+/// How often the phones on USB are listed for the app while none is connected (in samples): there is no event for them.
+const PHONES_EVERY: u32 = 3;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 
 fn now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
@@ -98,17 +126,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let state_dir = PathBuf::from(&cfg.ipc.state_dir);
         let (sharing_tx, sharing_rx) = mpsc::channel(1);
         // Settings window choices (validated on save; an invalid file is ignored) override the config file.
-        let mut saved = router_core::settings::Settings::load(&state_dir.join("settings.json"));
-        if saved.is_none() && state_dir.join("devices.json").exists() && !state_dir.join("settings.json").exists() {
-            // An install from before the generic defaults (it has run before, but never saved settings): keep its
-            // built-in setup as its settings, once.
-            let m = router_core::settings::Settings::migrated_from_builtin_defaults(&cfg);
-            match m.save(&state_dir.join("settings.json")) {
-                Ok(()) => tracing::info!("migrated this Mac's built-in setup (wired port en11, name deb) into settings.json"),
-                Err(e) => tracing::warn!("saving migrated settings: {e}"),
-            }
-            saved = Some(m);
-        }
+        let saved = router_core::settings::Settings::load(&state_dir.join("settings.json"));
         if let Some(s) = &saved {
             s.apply_to(&mut cfg);
         }
@@ -119,8 +137,24 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             Ok("dataplane") => cfg.phone.engine_placement = platform::EnginePlacement::Dataplane,
             _ => {}
         }
-        let enabled = std::fs::read_to_string(state_dir.join("enabled")).map(|s| s.trim() != "0").unwrap_or(true);
+        let enabled = match std::fs::read_to_string(state_dir.join("enabled")).as_deref().map(str::trim) {
+            Ok("0") => false,
+            Ok("1") => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true, // a new install
+            // damaged: a hotspot that starts by itself (and takes the Mac's Wi-Fi) is the worse surprise
+            other => {
+                tracing::warn!("the saved Routing switch is unreadable ({other:?}): off");
+                false
+            }
+        };
         let stopped = state_dir.join("stopped").exists();
+        let mut backup = Backup::default();
+        let mark = std::fs::metadata(state_dir.join(BACKUP_MARK)).and_then(|m| m.modified()).ok();
+        if mark.is_some_and(|t| t.elapsed().is_ok_and(|age| age < backup::RESUME_WITHIN)) {
+            let was = std::fs::read_to_string(state_dir.join(BACKUP_MARK)).unwrap_or_default();
+            tracing::info!("a power cut was going on until just now ({}): going on", was.trim());
+            backup.resume(tokio::time::Instant::now(), was.trim());
+        }
         let phone_macs = cfg.loop_guard.phone_wifi_macs.iter().filter_map(|m| router_core::config::parse_mac(m)).collect();
         let leases_path = cfg.ipc.bootpd_leases.clone();
         let devices = router_core::devices::DevicePrefs::load(&state_dir.join("devices.json"));
@@ -136,8 +170,15 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             lease_seen: false,
             last_activity: tokio::time::Instant::now(),
             was_run: false,
+            run_since: tokio::time::Instant::now(),
             was_on_ac: None,
             awake_deadline: None,
+            heat: HeatFilter::default(),
+            backup,
+            follow: Follow::default(),
+            internet: Default::default(),
+            backup_marked: mark.map(|_| (tokio::time::Instant::now(), "")),
+            slept_at: None,
             state_dir,
             power,
             events,
@@ -176,7 +217,12 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
     }
 
     pub fn status(&self) -> Status {
-        let mut st = self.sup.status(self.enabled, self.lease.held(now()));
+        let mut st = self.sup.status(self.enabled || self.backup.active(), self.lease.held(now()));
+        st.backup = self.backup.view(tokio::time::Instant::now());
+        st.waiting_for_source = self.follow.waiting();
+        if self.internet.offline() && st.phone.is_some() {
+            st.faults.push(router_core::faults::Fault::PhoneNoInternet);
+        }
         st.hotspot = self.hotspot.clone();
         st.traffic = Some(self.meter.view(&crate::local_date()));
         st.notices = self.notifier.notices();
@@ -254,6 +300,10 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         if enabled && ports.is_empty() {
             return Err((ErrorCode::BadRequest, "Choose at least one port to share to, or switch Internet Sharing off.".into()));
         }
+        if enabled {
+            let new = ports.iter().filter(|p| !self.sharing_ports.iter().any(|s| s.ifname == **p && s.shared));
+            self.refuse_routed(new.cloned())?;
+        }
         if self.sharing_applying {
             return Err((ErrorCode::BadRequest, "Still applying the last change to Internet Sharing; try again in a moment.".into()));
         }
@@ -263,9 +313,11 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         self.sharing_error = None;
         self.sup.hold_sharing_repair(true);
         let (b, tx) = (Arc::clone(self.sup.backend()), self.sharing_tx.clone());
+        // only unplugged ports ticked: nothing can come up yet, and that is no error
+        let plugged = self.sharing_ports.iter().any(|s| s.present && ports.contains(&s.ifname));
         tokio::spawn(async move {
             let r = b.set_internet_sharing(enabled, &ports).await.map_err(|e| e.to_string()).and_then(|a| {
-                if enabled && a.restarted && !a.back_up {
+                if enabled && plugged && a.restarted && !a.back_up {
                     Err("Internet Sharing has not come back yet; Lanloom keeps restarting it on its own.".into())
                 } else {
                     Ok(a)
@@ -315,8 +367,11 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
 
     fn persist_stopped(&self) {
         let p = self.state_dir.join("stopped");
-        let _ = std::fs::create_dir_all(&self.state_dir);
-        let _ = if self.stopped { std::fs::write(p, "1") } else { std::fs::remove_file(p) };
+        if !self.stopped {
+            let _ = std::fs::remove_file(p);
+        } else if let Err(e) = router_core::files::save(&p, b"1") {
+            tracing::warn!("saving that Lanloom was stopped (after a restart of the Mac it would run again): {e}");
+        }
     }
 
     /// Keep the Mac awake (and, with automatic lid mode, running with the lid closed) only while it is useful: see
@@ -326,26 +381,39 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let st = self.status();
         let lan_up = st.lan.as_ref().is_some_and(|l| l.bridge_present);
         let starting = st.faults.iter().any(|f| matches!(f, router_core::faults::Fault::SharingStarting));
-        let sharing = run && (lan_up || starting);
-        let p = (self.power)();
+        // The backup counts from its first moment, before the hotspot is up: a closed Mac allowed to sleep in between
+        // would be asleep for the whole power cut. (Not with Internet Sharing switched off: nothing would come up.)
+        let switched_on = run && !self.was_run;
+        if switched_on {
+            self.run_since = now;
+        }
+        // The same when routing has just started: the first pass knows no hotspot yet, and the stay-awake of waiting for
+        // the phone is over with it.
+        let fresh = now.saturating_duration_since(self.run_since) < STARTING;
+        let backup = (self.backup.active() || fresh) && self.sharing_on != Some(false);
+        let sharing = run && (lan_up || starting || backup);
+        let standby = self.sup.desired.standby;
+        let p = self.sup.observed.power;
         // Only devices on the Wi-Fi hotspot count: a wired server (always answering) would otherwise keep a
         // battery-powered Mac awake for ever. On power there is no timeout anyway.
         let in_use = st.devices.iter().any(|d| d.online && !d.wired);
         let unplugged = self.was_on_ac == Some(true) && !p.on_ac;
         // Routing switched on (not a sharing restart: a wake or a repair must not buy a closed Mac another window)
-        let switched_on = run && !self.was_run;
         if in_use || switched_on || unplugged {
             self.last_activity = now;
         }
         self.was_run = run;
         self.was_on_ac = Some(p.on_ac);
         let power = self.sup.config().power.clone();
-        let idle = (power.idle_sleep_minutes > 0).then(|| Duration::from_secs(u64::from(power.idle_sleep_minutes) * 60));
+        // No idle limit in a power cut: phones doze for an hour and more, and a closed Mac that slept meanwhile could
+        // not be woken by them. Down to the battery cutoff. (Standby has its own, shorter limits.)
+        let idle = (power.idle_sleep_minutes > 0 && run && !self.backup.active())
+            .then(|| Duration::from_secs(u64::from(power.idle_sleep_minutes) * 60));
         let quiet = now.saturating_duration_since(self.last_activity);
-        let keep = router_core::lid::keep_awake(sharing, p, power.lid_cutoff_percent, idle, quiet);
+        let keep = router_core::lid::keep_awake(sharing || standby, p, power.lid_cutoff_percent, idle, quiet);
         if keep != self.sup.desired.keep_awake {
             tracing::info!(
-                "keep awake: {} (sharing {sharing}, on power {}, battery {:?}%, quiet {} min)",
+                "keep awake: {} (sharing {sharing}, standby {standby}, on power {}, battery {:?}%, quiet {} min)",
                 if keep { "on" } else { "off" },
                 p.on_ac,
                 p.battery_percent,
@@ -360,14 +428,93 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         self.sup.desired.lid_mode = keep && power.auto_lid;
     }
 
-    fn persist_enabled(&self) {
-        let _ = std::fs::create_dir_all(&self.state_dir);
-        let _ = std::fs::write(self.state_dir.join("enabled"), if self.enabled { "1" } else { "0" });
+    fn persist_enabled(&self) -> std::io::Result<()> {
+        let (p, now) = (self.state_dir.join("enabled"), if self.enabled { "1" } else { "0" });
+        if std::fs::read_to_string(&p).is_ok_and(|saved| saved == now) {
+            return Ok(());
+        }
+        router_core::files::save(&p, now.as_bytes()).inspect_err(|e| tracing::warn!("saving the Routing switch: {e}"))
+    }
+
+    /// Should routing run now? Asks the power-cut backup too (it judges on facts of this very moment).
+    fn plan_run(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        let cfg = self.sup.config();
+        let (source, keep_online) = (cfg.phone.uplink_source, cfg.phone.keep_mac_online);
+        let armed = cfg.power.power_cut_backup && !self.enabled && !self.stopped && !matches!(source, UplinkSource::Wifi | UplinkSource::Ethernet);
+        let facts = backup::Facts {
+            armed,
+            on_ac: self.sup.observed.power.on_ac,
+            wifi: armed && self.sup.backend().wifi_uplink().is_some(),
+            phone_up: matches!(self.sup.observed.phone, platform::PhoneLinkState::Up { .. }),
+        };
+        let was = self.backup.view(now);
+        self.backup.observe(now, facts);
+        let view = self.backup.view(now);
+        if view != was {
+            tracing::info!("power-cut backup: {was:?} -> {view:?} ({facts:?})");
+        }
+        self.mark_backup(now);
+        let cfg = self.sup.config();
+        let armed = cfg.phone.stop_without_source && self.enabled && !self.stopped && follow::applies(source);
+        let facts = follow::Facts {
+            armed,
+            source: if self.wifi_serves_ports(source) {
+                follow::Source::Up
+            } else {
+                router_core::reconcile::source_there(source, &self.sup.observed)
+            },
+            sharing: armed && !self.follow.armed() && (self.sup.desired.run || !self.sup.backend().lan_bridges().is_empty()),
+            on_ac: self.sup.observed.power.on_ac,
+        };
+        let was = self.follow.waiting();
+        self.follow.observe(now, facts);
+        let waiting = self.follow.waiting();
+        if waiting != was {
+            tracing::info!("hotspot {} ({facts:?})", if waiting { "waits for a phone or a cable" } else { "no longer waits" });
+        }
+        let run = ((self.enabled && !waiting) || self.backup.active()) && !self.stopped;
+        if run != self.sup.desired.run {
+            tracing::info!(
+                "routing {} (enabled: {}, stopped by the user: {}, waiting for a source: {waiting}, power-cut backup: {view:?})",
+                if run { "starts" } else { "stops" },
+                self.enabled,
+                self.stopped
+            );
+        }
+        self.sup.desired.run = run;
+        // looking for the phone needs the link, whatever the setting says about normal times
+        self.sup.desired.mac_online = keep_online || self.backup.pending() || waiting;
+        self.sup.desired.standby = self.backup.standby(now) || (self.follow.standby(now) && self.sharing_on != Some(false));
+        run
+    }
+
+    /// The Mac's own Wi-Fi is the source and only wired ports are shared: nobody needs the radio for a hotspot.
+    fn wifi_serves_ports(&self, source: UplinkSource) -> bool {
+        let mut shared = self.sharing_ports.iter().filter(|p| p.shared).peekable();
+        source == UplinkSource::Auto && self.sup.observed.wifi.is_some() && shared.peek().is_some() && shared.all(|p| !p.wifi)
+    }
+
+    /// Keep `BACKUP_MARK` fresh during a power cut; remove it afterwards.
+    fn mark_backup(&mut self, now: tokio::time::Instant) {
+        let p = self.state_dir.join(BACKUP_MARK);
+        if let Some(m) = self.backup.mark() {
+            if self.backup_marked.is_none_or(|(t, was)| was != m || now.saturating_duration_since(t) >= BACKUP_MARK_EVERY) {
+                let _ = std::fs::create_dir_all(&self.state_dir);
+                if let Err(e) = std::fs::write(&p, m) {
+                    tracing::warn!("writing {}: {e}", p.display());
+                }
+                self.backup_marked = Some((now, m));
+            }
+        } else if self.backup_marked.take().is_some() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// Refresh inputs, reconcile once, broadcast if anything changed.
     pub async fn tick(&mut self) {
-        self.sup.set_power((self.power)());
+        let power = self.heat.settle(tokio::time::Instant::now(), (self.power)());
+        self.sup.set_power(power);
         if let Ok(text) = std::fs::read_to_string(&self.leases_path) {
             self.leases = router_core::leases::parse(&text);
         }
@@ -386,29 +533,55 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             tracing::info!("the app stopped heartbeating (menu open, crashed or quit without stopping): routing continues");
         }
         self.lease_seen = held;
-        let run = self.enabled && !self.stopped;
-        if run != self.sup.desired.run {
-            tracing::info!(
-                "routing {} (enabled: {}, stopped by the user: {})",
-                if run { "starts" } else { "stops" },
-                self.enabled,
-                self.stopped
-            );
-        }
-        self.sup.desired.run = run;
-        self.sup.desired.mac_online = self.sup.config().phone.keep_mac_online;
+        let run = self.plan_run();
         self.plan_awake(run);
         self.sup.step().await;
-        // The pass just read the bridge: a device that joined counts now, not a pass later.
-        let before = (self.sup.desired.keep_awake, self.sup.desired.lid_mode);
+        // The pass just read the phone and the bridge: a phone that came up starts the backup now, and a device that
+        // joined counts now, not a pass later.
+        let before = self.sup.desired.clone();
+        let run = self.plan_run();
         self.plan_awake(run);
-        if (self.sup.desired.keep_awake, self.sup.desired.lid_mode) != before {
+        if self.sup.desired != before {
             self.sup.step().await;
         }
+        self.drop_routed_ports().await;
         // The device list was just refreshed: feed its traffic signal to presence before publishing, so a device
         // that just joined is never shown (or announced) as away for the moment until the next meter sample.
         self.observe_bridge_snapshot();
         self.publish();
+    }
+
+    /// Ports with a router behind them leave the settings: the supervisor keeps them out of the hotspot's network, but only
+    /// as long as it runs, and after a power cut the Mac may be up before the router shows itself.
+    async fn drop_routed_ports(&mut self) {
+        let old = router_core::settings::Settings::from_config(self.sup.config(), self.data_warning_mb);
+        let routed = self.sup.routed_ports().clone();
+        let mut new = old.clone();
+        new.wired_ports.retain(|p| !routed.contains(&p.ifname));
+        if new == old {
+            return;
+        }
+        if let Err(e) = new.save(&self.state_dir.join("settings.json")) {
+            tracing::warn!("saving the settings without a port to a router: {e}"); // the next pass tries again
+            return;
+        }
+        for p in old.wired_ports.iter().filter(|p| routed.contains(&p.ifname)) {
+            tracing::warn!("settings: {} ({}) leads to a router, no longer one of the hotspot's ports", p.ifname, p.service_name);
+            self.notifier.port_leads_to_router(&p.service_name, unix_ms());
+        }
+        self.sup.apply_settings(&new, router_core::settings::diff(&old, &new)).await;
+    }
+
+    /// Joining a port to the hotspot's network when a router is behind it would make one network out of two, each with
+    /// its own DHCP server.
+    fn refuse_routed(&self, ports: impl Iterator<Item = String>) -> Result<(), (ErrorCode, String)> {
+        match ports.into_iter().find(|p| self.sup.backend().leads_to_router(p)) {
+            Some(p) => Err((
+                ErrorCode::BadRequest,
+                format!("{p} is connected to a router or a tethering phone: it can bring this Mac the internet, but it cannot be a port of the hotspot."),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The last pass's bridge list, timed from when it was read (re-feeding it never makes a device look newer).
@@ -429,7 +602,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             self.local_names = names.clone();
             self.sup.set_local_names(names);
         }
-        let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let unix_ms = unix_ms();
         if self.notifier.observe(&st, tokio::time::Instant::now(), unix_ms) {
             if let Some(n) = self.notifier.notices().last() {
                 tracing::info!("notice: {} — {}", n.title, n.body);
@@ -452,6 +625,33 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             st.seq = st.seq.max(1);
             let _ = self.events.send(st.clone());
             self.last = Some(st);
+        }
+    }
+
+    /// Every minute, while the phone is the source: does anything come back from the internet through it?
+    pub fn check_internet(&mut self, done: &mpsc::Sender<InternetResult>) {
+        use platform::PhoneLinkState as P;
+        let up = match &self.sup.observed.phone {
+            P::Holding { .. } => return, // a USB blink: whatever was known stays
+            P::Up { .. } => !matches!(self.sup.config().phone.uplink_source, UplinkSource::Wifi | UplinkSource::Ethernet),
+            _ => false,
+        };
+        let servers = router_core::internet::targets(&self.sup.config().dns.upstreams);
+        let ifname = self.sup.phone_ifname();
+        if !self.internet.start(tokio::time::Instant::now(), up && ifname.is_some() && !servers.is_empty()) {
+            return;
+        }
+        let (b, tx, ifname) = (Arc::clone(self.sup.backend()), done.clone(), ifname.unwrap_or_default());
+        tokio::task::spawn_blocking(move || {
+            let reached = b.internet_reachable(&ifname, &servers);
+            let _ = tx.blocking_send(InternetResult { reached, received: b.interface_bytes(&ifname).map(|(rx, _)| rx) });
+        });
+    }
+
+    pub fn internet_checked(&mut self, r: InternetResult) {
+        if self.internet.done(tokio::time::Instant::now(), r.reached, r.received) {
+            tracing::info!("the phone's internet: {}", if self.internet.offline() { "nothing comes back" } else { "back" });
+            self.publish();
         }
     }
 
@@ -563,6 +763,11 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         if self.meter_samples.is_multiple_of(METER_SAVE_EVERY) {
             self.save_usage();
         }
+        let connected = matches!(self.sup.observed.phone, platform::PhoneLinkState::Up { .. } | platform::PhoneLinkState::Holding { .. });
+        let looking = (self.sup.desired.run || self.sup.desired.mac_online) && !connected;
+        if looking && self.meter_samples.is_multiple_of(PHONES_EVERY) {
+            self.list_phones();
+        }
         self.publish();
     }
 
@@ -605,6 +810,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             Request::ReleaseLease => self.lease.release(conn).map_err(lease_err).map(|()| {
                 // Explicit "Stop Sharing & Quit": the only app action that tears the network down.
                 tracing::info!("stopped by the user (Stop Sharing & Quit)");
+                self.backup.dismiss();
                 self.stopped = true;
                 self.persist_stopped();
             }),
@@ -612,8 +818,16 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 if self.enabled != enabled {
                     tracing::info!("routing switched {} from the menu", if enabled { "on" } else { "off" });
                 }
+                if !enabled {
+                    self.backup.dismiss(); // not again before the power is back
+                }
                 self.enabled = enabled;
-                self.persist_enabled();
+                if let Err(e) = self.persist_enabled() {
+                    self.tick().await; // it does apply now
+                    let on = if enabled { "on" } else { "off" };
+                    let message = format!("Routing is {on}, but this could not be saved ({e}): a restart of the Mac undoes it.");
+                    return Response::Error { code: ErrorCode::Internal, message };
+                }
                 Ok(())
             }
             Request::SetLidMode { enabled } => {
@@ -648,8 +862,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                     platform::EnginePlacement::Broker => "broker",
                     platform::EnginePlacement::Dataplane => "dataplane",
                 };
-                let _ = std::fs::create_dir_all(&self.state_dir);
-                let _ = std::fs::write(self.state_dir.join("engine_placement"), name);
+                let _ = router_core::files::save(&self.state_dir.join("engine_placement"), name.as_bytes());
                 self.sup.set_engine_placement(placement).await;
                 Ok(())
             }
@@ -684,7 +897,8 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         tracing::info!("platform event: {e:?}");
         match e {
             PlatformEvent::Power(PowerEvent::WillSleep { ack }) => {
-                self.persist_enabled();
+                let _ = self.persist_enabled();
+                self.slept_at = Some(std::time::SystemTime::now());
                 if let Err(err) = self.sup.backend().ack_sleep(ack) {
                     tracing::warn!("ack sleep: {err}");
                 }
@@ -692,6 +906,10 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             }
             PlatformEvent::Power(PowerEvent::DidWake) => {
                 tracing::info!("system woke: full re-assert");
+                // unknown (no WillSleep seen, or the clock was set back): as if it had been long
+                let slept = self.slept_at.take().and_then(|t| t.elapsed().ok()).unwrap_or(Duration::MAX);
+                self.backup.after_wake(slept);
+                self.follow.after_wake(tokio::time::Instant::now());
                 self.notifier.after_wake(tokio::time::Instant::now());
                 self.sup.after_wake();
                 self.tick().await;
@@ -700,6 +918,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 if !closed {
                     // someone opened the lid: the Mac is in use, give the hotspot a fresh window
                     self.last_activity = tokio::time::Instant::now();
+                    self.follow.lid_opened(self.last_activity);
                 }
                 self.tick().await;
             }
@@ -711,10 +930,14 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         }
     }
 
-    /// Refresh the USB phone list (Settings picker): read-only, at start and on the safety tick.
+    /// Refresh what the app shows of ports and phones: read-only, at start and on the safety tick.
     pub fn refresh_phones(&mut self) {
         self.ethernet_ports = self.sup.backend().ethernet_ports();
         self.sharing_ports = self.sup.backend().sharing_ports();
+        self.list_phones();
+    }
+
+    fn list_phones(&mut self) {
         let never = self.sup.config().phone.never_use.clone();
         self.phones = self.sup.backend().usb_phones().into_iter().filter(|p| !never.contains(&p.serial)).collect();
     }
@@ -726,6 +949,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         }
         let old = router_core::settings::Settings::from_config(self.sup.config(), self.data_warning_mb);
         if new.wired_ports != old.wired_ports {
+            self.refuse_routed(new.wired_ports.iter().filter(|p| !old.wired_ports.contains(p)).map(|p| p.ifname.clone()))?;
             let real: Vec<(String, String)> =
                 self.sup.backend().ethernet_ports().into_iter().map(|p| (p.ifname, p.service)).collect();
             router_core::settings::check_new_wired_ports(&old.wired_ports, &new.wired_ports, &real)
@@ -754,6 +978,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         let mut probe = tokio::time::interval(router_core::presence::PROBE_EVERY);
         probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (probe_tx, mut probe_rx) = mpsc::channel::<ProbeResult>(2);
+        let (net_tx, mut net_rx) = mpsc::channel::<InternetResult>(2);
         let mut sharing_rx = self.sharing_rx.take().unwrap_or_else(|| mpsc::channel(1).1);
         meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         safety.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -769,6 +994,7 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
             let dp_retry = self.sup.dataplane_retry_at();
             let sharing_retry = self.sup.sharing_retry_at();
             let awake_deadline = self.awake_deadline;
+            let (backup_check, follow_check) = (self.backup.next_check(), self.follow.next_check());
             tokio::select! {
                 m = rx.recv() => match m {
                     Some(CoreMsg::Request { conn, req, reply }) => {
@@ -817,11 +1043,16 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 _ = sleep_until(dp_retry) => self.tick().await,
                 _ = sleep_until(sharing_retry) => self.tick().await,
                 _ = sleep_until(awake_deadline) => self.tick().await,
+                _ = sleep_until(backup_check) => self.tick().await,
+                _ = sleep_until(follow_check) => self.tick().await,
                 _ = safety.tick() => self.safety_tick().await,
                 _ = meter.tick() => {
                     self.meter_tick();
+                    self.check_internet(&net_tx);
                     let paced = last_phone_try.is_none_or(|t: tokio::time::Instant| t.elapsed() >= Duration::from_secs(5));
-                    if paced && self.sup.phone_waiting() {
+                    if self.sup.dataplane_died() {
+                        self.tick().await;
+                    } else if paced && self.sup.phone_waiting() {
                         tracing::info!("a phone is ready on USB: connecting");
                         last_phone_try = Some(tokio::time::Instant::now());
                         self.tick().await;
@@ -829,8 +1060,9 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
                 }
                 _ = probe.tick() => self.start_probe(&probe_tx),
                 Some(r) = probe_rx.recv() => self.probe_done(r),
+                Some(r) = net_rx.recv() => self.internet_checked(r),
                 Some(r) = sharing_rx.recv() => self.sharing_done(r).await,
-                _ = shutdown.changed() => if *shutdown.borrow() { break },
+                _ = stop_asked(&mut shutdown) => break,
             }
         }
         tracing::info!("broker stopping: tearing down");
@@ -840,6 +1072,14 @@ impl<B: PlatformBackend, D: DataPlane> Core<B, D> {
         self.sup.begin_shutdown();
         self.sup.step().await;
     }
+}
+
+/// An internet check's result (from a blocking thread).
+#[derive(Debug, Clone, Copy)]
+pub struct InternetResult {
+    pub reached: Option<bool>,
+    /// Bytes received through the phone so far.
+    pub received: Option<u64>,
 }
 
 /// A presence round's result (from a blocking thread).
@@ -858,6 +1098,16 @@ async fn changed(rx: &mut Option<watch::Receiver<platform::PhoneLinkState>>) -> 
     match rx {
         Some(r) => r.changed().await.is_ok(),
         None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the broker is asked to stop. Never, if nobody can ask (the signal handler could not be installed): it
+/// goes on routing then, and does not spin.
+async fn stop_asked(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

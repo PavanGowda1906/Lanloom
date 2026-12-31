@@ -60,8 +60,12 @@ pub fn generate(plan: &FirewallPlan, wired: &[String], ext_ifindex: Option<u32>)
         lan_ifs.push(iface(w)?.to_owned());
     }
     let lan_set = format!("{{ {} }}", lan_ifs.join(" "));
+    // where it goes out, if there is such a place yet
+    let ext = match &plan.nat {
+        Some(n) if !n.ext_ifname.is_empty() => Some(iface(&n.ext_ifname)?),
+        _ => None,
+    };
     if let Some(n) = &plan.nat {
-        let ext = iface(&n.ext_ifname)?;
         let cidrs: Vec<String> = n.lan_cidrs.iter().map(|(a, p)| net(*a, *p)).collect();
         let _ = writeln!(s, "table <lanloom_lan> const {{ {} }}", cidrs.join(", "));
         // Sources a LAN port may legitimately show: its subnets and self-assigned link-local. (DHCP's 0.0.0.0 has
@@ -80,21 +84,22 @@ pub fn generate(plan: &FirewallPlan, wired: &[String], ext_ifindex: Option<u32>)
             let ips: Vec<String> = n.blocked.iter().map(Ipv4Addr::to_string).collect();
             let _ = writeln!(s, "table <lanloom_blocked> const {{ {} }}", ips.join(", "));
         }
-        let _ = writeln!(s, "nat on {ext} inet from <lanloom_lan> to any -> ({ext})");
+        if let Some(ext) = ext {
+            let _ = writeln!(s, "nat on {ext} inet from <lanloom_lan> to any -> ({ext})");
+        }
     }
     if let Some((from, port)) = plan.dns_redirect {
         let ip = from.ip();
         let _ = writeln!(s, "rdr pass on {lan} inet proto {{ udp tcp }} from any to {ip} port 53 -> {ip} port {port}");
     }
     if let Some(n) = &plan.nat {
-        let ext = iface(&n.ext_ifname)?;
         // A device without an address yet asks DHCP from 0.0.0.0: let exactly that through to Internet Sharing's
         // DHCP server (broadcast, or the bridge's own address), before the spoofing guard below would drop it.
         let _ = writeln!(s, "pass in quick on {lan_set} inet proto udp from 0.0.0.0 port 68 to 255.255.255.255 port 67 no state");
         let _ = writeln!(s, "pass in quick on {lan_set} inet proto udp from 0.0.0.0 port 68 to ({lan}) port 67 no state");
         // A LAN device may not pretend to be someone else (e.g. forge a DNS server's reply to the forwarder).
         let _ = writeln!(s, "block drop in quick on {lan_set} inet from ! <lanloom_src> to any");
-        if n.phone_net.is_some() {
+        if let (Some(_), Some(ext)) = (n.phone_net, ext) {
             // Nothing on the phone's side (the phone, its apps, its network) may open a connection to the Mac.
             // Replies to the Mac's own and the hotspot's connections carry ACK and are not matched.
             let _ = writeln!(s, "block drop in quick on {ext} inet proto tcp from any to any flags S/SA");
@@ -147,8 +152,11 @@ pub fn generate(plan: &FirewallPlan, wired: &[String], ext_ifindex: Option<u32>)
         // The forwarder listens on the wildcard address (it must exist before Internet Sharing does): only LAN
         // clients (and the Mac itself on lo0) may reach it.
         let _ = writeln!(s, "block drop in quick on ! lo0 proto {{ udp tcp }} from ! <lanloom_lan> to self port {dns_port}");
-        let rtable = ext_ifindex.map(|i| format!(" rtable {i}")).unwrap_or_default();
-        let _ = writeln!(s, "pass in quick on {lan} inet from <lanloom_lan> to ! <lanloom_lan> flags any keep state{rtable}");
+        // Without its interface (an adapter pulled out) there is no way out: a rule without `rtable` would send the traffic
+        // along the Mac's own routes. Internet Sharing's own rule then ends it in loopback.
+        if let (Some(_), Some(i)) = (ext, ext_ifindex) {
+            let _ = writeln!(s, "pass in quick on {lan} inet from <lanloom_lan> to ! <lanloom_lan> flags any keep state rtable {i}");
+        }
         // The phone link is IPv4-only: refuse global IPv6 at once so clients fall back to IPv4 without waiting.
         let _ = writeln!(s, "block return in quick on {lan} inet6 from any to 2000::/3");
     }
@@ -219,12 +227,11 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
         if let Some(n) = p.nat.as_mut() {
             n.loop_guard = vec![Ipv4Addr::new(192, 168, 2, 7)];
         }
-        let r = generate(&p, &[], None).unwrap();
+        let r = generate(&p, &[], Some(34)).unwrap();
         assert!(r.contains("table <phone_wlan> const { 192.168.2.7 }"));
         let guard = r.find("block drop in quick on bridge100 inet from <phone_wlan> to ! 192.168.2.0/24").unwrap();
         let pass = r.find("pass in quick on bridge100").unwrap();
         assert!(guard < pass, "blocks are quick and must come before the quick pass");
-        assert!(r.contains("keep state\n"), "no index → main routing table");
     }
 
     #[test]
@@ -290,7 +297,11 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
             n.mac_shield = Some(vec![Ipv4Addr::new(192, 168, 2, 250)]);
         }
         let guard = FirewallPlan { lan_ifname: String::new(), dns_redirect: None, nat: None, uplink_guard: Some("feth0".into()) };
-        for (p, wired) in [(plan(), vec![]), (full, vec!["en11".to_owned()]), (guard, vec![])] {
+        let mut unsourced = full.clone();
+        if let Some(n) = unsourced.nat.as_mut() {
+            (n.ext_ifname, n.phone_net) = (String::new(), None);
+        }
+        for (p, wired) in [(plan(), vec![]), (full, vec!["en11".to_owned()]), (guard, vec![]), (unsourced, vec!["en11".to_owned()])] {
             let r = generate(&p, &wired, Some(34)).unwrap();
             let mut c = std::process::Command::new("/sbin/pfctl")
                 .args(["-n", "-f", "-"])
@@ -306,8 +317,6 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
         }
     }
 
-    /// Routing off, the Mac online through the phone: the phone's side still cannot open connections to the Mac,
-    /// and nothing else is loaded (no NAT, no LAN rules, no DNS redirect).
     #[test]
     fn port_ranges_leave_exactly_the_kept_ports() {
         assert_eq!(ports_except(&[53, 67, 5353, 53]), "1:52, 54:66, 68:5352, 5354:65535");
@@ -316,6 +325,31 @@ block return in quick on bridge100 inet6 from any to 2000::/3\n";
         assert_eq!(ports_except(&[]), "1:65535");
     }
 
+    /// The hotspot runs, but there is no phone or cable yet: everything that concerns its devices, and nothing goes out.
+    #[test]
+    fn without_a_source_only_the_way_out_is_missing() {
+        let (mut with, mut without) = (plan(), plan());
+        for (p, ext) in [(&mut with, "feth0"), (&mut without, "")] {
+            let n = p.nat.as_mut().unwrap();
+            (n.ext_ifname, n.phone_net, n.mac_shield) = (ext.into(), None, Some(vec![]));
+        }
+        let (with, without) = (generate(&with, &[], Some(34)).unwrap(), generate(&without, &[], None).unwrap());
+        let gone: Vec<&str> = with.lines().filter(|l| !without.lines().any(|w| w == *l)).collect();
+        assert_eq!(
+            gone,
+            [
+                "nat on feth0 inet from <lanloom_lan> to any -> (feth0)",
+                "pass in quick on bridge100 inet from <lanloom_lan> to ! <lanloom_lan> flags any keep state rtable 34"
+            ]
+        );
+        assert!(without.lines().all(|l| with.lines().any(|w| w == l)), "{without}");
+        // the adapter it went out of was pulled out: not along the Mac's own routes instead
+        let r = generate(&plan(), &[], None).unwrap();
+        assert!(r.contains("nat on feth0") && !r.contains("keep state"), "{r}");
+    }
+
+    /// Routing off, the Mac online through the phone: the phone's side still cannot open connections to the Mac,
+    /// and nothing else is loaded (no NAT, no LAN rules, no DNS redirect).
     #[test]
     fn not_sharing_keeps_only_the_phone_side_guard() {
         let p = FirewallPlan { lan_ifname: String::new(), dns_redirect: None, nat: None, uplink_guard: Some("feth0".into()) };
