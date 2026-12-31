@@ -79,6 +79,16 @@ impl SourceSaid {
     }
 }
 
+/// Resolves when the engine is asked to stop, or when nobody is left who could ask: its owner is gone. (Waiting for the
+/// next change alone would return at once, for ever, then: a full CPU core, and the phone never let go.)
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Link outputs while there is no device: reports go out, frames to the phone are dropped.
 async fn report_only(reports: &mpsc::Sender<LinkReport>, outs: Vec<LinkOut>) {
     for o in outs {
@@ -99,6 +109,15 @@ pub struct Counters {
 }
 
 const TICK: Duration = Duration::from_millis(50);
+/// A phone that stays on USB but takes no data for this long is treated as gone and opened anew. Without a limit the
+/// whole engine waits for that one transfer: nothing received, no DHCP renewal, no end when asked to stop.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Before opening such a phone again: at once the first two times, then after 5 s (so once in 10 s with the timeout).
+/// Not longer: nobody looks at USB meanwhile, and a phone that was just replugged would wait for the end of it.
+fn stuck_pause(times: u32) -> Duration {
+    if times <= 2 { Duration::ZERO } else { Duration::from_secs(5) }
+}
 const INIT_BACKOFF_MIN: Duration = Duration::from_millis(100);
 const INIT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
@@ -135,6 +154,8 @@ pub struct Engine<S, HR, HT> {
     reports: mpsc::Sender<LinkReport>,
     link: Link,
     start: Instant,
+    /// Times in a row the phone took no data (`SEND_TIMEOUT`), without a working link in between.
+    stuck: u32,
     pub counters: Counters,
 }
 
@@ -149,7 +170,7 @@ where
     N: Notify,
 {
     pub fn new(cfg: LinkConfig, source: S, host_rx: HR, host_tx: HT, reports: mpsc::Sender<LinkReport>) -> Self {
-        Self { source, host_rx, host_tx, reports, link: Link::new(cfg), start: Instant::now(), counters: Counters::default() }
+        Self { source, host_rx, host_tx, reports, link: Link::new(cfg), start: Instant::now(), stuck: 0, counters: Counters::default() }
     }
 
     fn now(&self) -> Duration {
@@ -178,7 +199,16 @@ where
         }
         let max_t = (info.max_transfer as usize).clamp(rndis::PACKET_HEADER_LEN + 64, 64 * 1024);
         for t in aggregate(frames, max_t, info.max_packets_per_transfer as usize) {
-            tx.send(t).await?;
+            match tokio::time::timeout(SEND_TIMEOUT, tx.send(t)).await {
+                Ok(sent) => sent?,
+                Err(_) => {
+                    self.stuck = self.stuck.saturating_add(1);
+                    if self.stuck.is_power_of_two() {
+                        tracing::warn!("the phone is on USB but took no data for {SEND_TIMEOUT:?} (#{}): opening it anew", self.stuck);
+                    }
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
             self.counters.transfers_out += 1;
         }
         self.counters.frames_to_phone += frames.len() as u64;
@@ -200,7 +230,11 @@ where
             // phone). Only fields other than `source` are touched while it is pending.
             let session = loop {
                 let ev = {
-                    let mut next = std::pin::pin!(self.source.next());
+                    let (source, pause) = (&mut self.source, stuck_pause(self.stuck));
+                    let mut next = std::pin::pin!(async move {
+                        tokio::time::sleep(pause).await;
+                        source.next().await
+                    });
                     loop {
                         tokio::select! {
                             ev = &mut next => break ev,
@@ -212,7 +246,7 @@ where
                                     let _ = self.reports.send(r).await;
                                 }
                             }
-                            _ = shutdown.changed() => if *shutdown.borrow() { return self.counters },
+                            _ = stopped(&mut shutdown) => return self.counters,
                         }
                     }
                 };
@@ -273,6 +307,9 @@ where
                         if let Err(e) = self.host_tx.write(&to_host) {
                             tracing::warn!("host write: {e}");
                         }
+                        if *self.link.phase() == Phase::Up {
+                            self.stuck = 0;
+                        }
                         let f = self.outs(link_out).await;
                         if self.send_frames(&mut tx, &info, &f).await.is_err() { break; }
                     }
@@ -292,7 +329,7 @@ where
                         let f = self.outs(o).await;
                         if self.send_frames(&mut tx, &info, &f).await.is_err() { break; }
                     }
-                    _ = shutdown.changed() => if *shutdown.borrow() { return self.counters },
+                    _ = stopped(&mut shutdown) => return self.counters,
                 }
             }
             tracing::info!("phone USB gone; holding");

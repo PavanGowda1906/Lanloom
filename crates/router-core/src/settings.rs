@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LocalRecord, WiredConfig};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// USB serial of the phone to use; empty = automatic (the phone with USB tethering on).
@@ -34,6 +34,30 @@ pub struct Settings {
     pub uplink_source: crate::config::UplinkSource,
     /// Hotspot devices may open connections to this Mac (File Sharing, Screen Sharing, AirPlay). Off by default.
     pub allow_lan_to_mac: bool,
+    /// Keep this Mac online through the phone while Routing is off. On by default.
+    pub keep_mac_online: bool,
+    /// Keep running with the lid closed, automatically. On by default.
+    pub auto_lid: bool,
+    /// On battery: let the Mac sleep after this many minutes without a device on the hotspot (0 = never).
+    pub idle_sleep_minutes: u32,
+    /// Power-cut backup: with Routing off, start it when the power and the home Wi-Fi go together, and stop it when
+    /// the power is back. Keeps the Mac awake on power to notice. Off by default.
+    pub power_cut_backup: bool,
+    /// With Routing on: stop the hotspot a minute after phone and cable are gone, start it when one is there. Off by
+    /// default: devices on the hotspot can also use it just to reach each other.
+    pub stop_without_source: bool,
+}
+
+/// Missing keys (a file saved by an older version) take the built-in defaults, not zero / off.
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_config(&Config::default(), 0)
+    }
+}
+
+/// 0 = never, else 5 minutes – 24 hours.
+pub fn valid_idle_minutes(m: u32) -> bool {
+    m == 0 || (5..=1440).contains(&m)
 }
 
 /// Wired ports a request adds or changes must be real Ethernet ports under their real service name (`real`: the
@@ -93,17 +117,12 @@ impl Settings {
             pause_airdrop: cfg.lan.pause_airdrop,
             allow_lan_to_mac: cfg.lan.allow_lan_to_mac,
             uplink_source: cfg.phone.uplink_source,
+            keep_mac_online: cfg.phone.keep_mac_online,
+            auto_lid: cfg.power.auto_lid,
+            idle_sleep_minutes: cfg.power.idle_sleep_minutes,
+            power_cut_backup: cfg.power.power_cut_backup,
+            stop_without_source: cfg.phone.stop_without_source,
         }
-    }
-
-    /// Lanloom installs from before 2026-12-08 ran with this Mac's setup built into the defaults (wired port en11
-    /// "Portncs 100Mbps" for `deb`, and the name `deb`). When such an install has no settings yet, these become its
-    /// settings once, so nothing changes for it; new installs start without them.
-    pub fn migrated_from_builtin_defaults(cfg: &Config) -> Self {
-        let mut s = Self::from_config(cfg, 0);
-        s.wired_ports = vec![WiredPort { ifname: "en11".into(), service_name: "Portncs 100Mbps".into() }];
-        s.local_names = vec![LocalName { name: "deb".into(), ip: Ipv4Addr::new(192, 168, 2, 250) }];
-        s
     }
 
     pub fn apply_to(&self, cfg: &mut Config) {
@@ -126,6 +145,11 @@ impl Settings {
         cfg.lan.pause_airdrop = self.pause_airdrop;
         cfg.lan.allow_lan_to_mac = self.allow_lan_to_mac;
         cfg.phone.uplink_source = self.uplink_source;
+        cfg.phone.keep_mac_online = self.keep_mac_online;
+        cfg.power.auto_lid = self.auto_lid;
+        cfg.power.idle_sleep_minutes = self.idle_sleep_minutes;
+        cfg.power.power_cut_backup = self.power_cut_backup;
+        cfg.phone.stop_without_source = self.stop_without_source;
         cfg.dns.local_records = self.local_names.iter().map(|n| LocalRecord { name: n.name.clone(), addr: n.ip }).collect();
     }
 
@@ -150,6 +174,9 @@ impl Settings {
         }
         if !CUTOFF_RANGE.contains(&self.lid_cutoff_percent) {
             return Err(format!("The battery cutoff must be {}–{} %.", CUTOFF_RANGE.start(), CUTOFF_RANGE.end()));
+        }
+        if !valid_idle_minutes(self.idle_sleep_minutes) {
+            return Err("The sleep timeout must be never, or 5 minutes to 24 hours.".into());
         }
         if self.daily_data_warning_mb > 1_000_000 {
             return Err("The daily data warning is too large.".into());
@@ -181,25 +208,12 @@ impl Settings {
 
     pub fn load(path: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
-        let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let mut s: Self = serde_json::from_value(raw.clone()).ok()?;
-        // A file saved before wired ports / local names were settings has no such keys: its Mac ran with the
-        // built-in en11 + deb setup, so keep that (an explicitly empty list in a newer file stays empty).
-        if raw.get("wired_ports").is_none() && raw.get("local_names").is_none() {
-            let legacy = Self::migrated_from_builtin_defaults(&Config::default());
-            s.wired_ports = legacy.wired_ports;
-            s.local_names = legacy.local_names;
-        }
+        let s: Self = serde_json::from_str(&text).ok()?;
         s.validate().is_ok().then_some(s) // an invalid file is ignored, never applied
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
+        crate::files::save(path, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 }
 
@@ -227,7 +241,9 @@ pub fn diff(old: &Settings, new: &Settings) -> Changes {
             || old.daily_data_warning_mb != new.daily_data_warning_mb
             || old.pause_airdrop != new.pause_airdrop
             || old.uplink_source != new.uplink_source
-            || old.allow_lan_to_mac != new.allow_lan_to_mac,
+            || old.allow_lan_to_mac != new.allow_lan_to_mac
+            || old.power_cut_backup != new.power_cut_backup
+            || old.stop_without_source != new.stop_without_source,
     }
 }
 
@@ -260,6 +276,9 @@ mod tests {
         t.dns_upstreams = vec![Ipv4Addr::new(8, 8, 8, 8)];
         t.lid_cutoff_percent = 30;
         t.pause_airdrop = true;
+        assert!(!t.power_cut_backup && !t.stop_without_source, "off unless asked for");
+        t.power_cut_backup = true;
+        t.stop_without_source = true;
         t.apply_to(&mut cfg);
         assert!(cfg.lan.pause_airdrop);
         assert_eq!(Settings::from_config(&cfg, 0), t);
@@ -286,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn ports_names_and_migration() {
+    fn ports_and_names() {
         let mut s = base();
         assert!(s.wired_ports.is_empty() && s.local_names.is_empty(), "generic defaults");
         s.wired_ports = vec![WiredPort { ifname: "en11".into(), service_name: "Portncs 100Mbps".into() }];
@@ -302,31 +321,19 @@ mod tests {
         let mut bad = s.clone();
         bad.wired_ports[0].ifname = "en11; rm".into();
         assert!(bad.validate().is_err());
-        let m = Settings::migrated_from_builtin_defaults(&Config::default());
-        assert_eq!(m.wired_ports[0].ifname, "en11");
-        assert_eq!(m.local_names[0].name, "deb");
-        assert!(m.validate().is_ok());
-        assert!(diff(&base(), &m).wired && diff(&base(), &m).names);
+        assert!(diff(&base(), &s).wired && diff(&base(), &s).names);
     }
 
     #[test]
-    fn a_settings_file_from_before_ports_and_names_keeps_the_builtin_setup() {
+    fn a_settings_file_with_missing_keys_gets_the_generic_defaults() {
         let dir = std::env::temp_dir().join(format!("lanloom-settings-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("settings.json");
-        // written by the feature-5 build: no wired_ports / local_names keys
+        // written by an older version: no wired_ports / local_names keys
         std::fs::write(&p, r#"{"usb_serial":"","hold_grace_secs":30,"dns_upstreams":["8.8.8.8"],"phone_dns_fallback":true,"lid_cutoff_percent":20,"daily_data_warning_mb":0}"#).unwrap();
         let s = Settings::load(&p).unwrap();
         assert_eq!(s.dns_upstreams, vec![Ipv4Addr::new(8, 8, 8, 8)], "its own values kept");
-        assert_eq!(s.wired_ports[0].ifname, "en11");
-        assert_eq!(s.local_names[0].name, "deb");
-        // a newer file with deliberately empty lists stays empty
-        let mut e = s.clone();
-        e.wired_ports.clear();
-        e.local_names.clear();
-        e.save(&p).unwrap();
-        let back = Settings::load(&p).unwrap();
-        assert!(back.wired_ports.is_empty() && back.local_names.is_empty());
+        assert!(s.wired_ports.is_empty() && s.local_names.is_empty(), "nobody else's ports or names");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use crate::backup::BackupView;
 use crate::faults::{Fault, RouterState};
 use crate::ipc::Status;
 
@@ -18,6 +19,9 @@ pub const SETTLE: Duration = Duration::from_secs(5);
 pub const WAKE_QUIET: Duration = Duration::from_secs(60);
 /// Notices kept in the status (the app shows those it has not shown yet).
 pub const KEEP: usize = 20;
+/// Devices remembered as "seen". A client cycling random MACs could otherwise grow `devices.json` (rewritten on
+/// every new MAC) and the "new device" notices without end; once full, unknown MACs are neither stored nor announced.
+pub const MAX_SEEN: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +31,9 @@ pub enum NoticeKind {
     TetheringOff,
     /// Another program on the Mac holds the phone's USB tethering.
     PhoneInUse,
+    /// The phone is connected but has no internet; and it is back.
+    PhoneNoInternet,
+    PhoneInternetBack,
     HotspotDown,
     HotspotUp,
     NewDevice,
@@ -34,6 +41,10 @@ pub enum NoticeKind {
     DeviceLeft,
     LidReverted,
     DataWarning,
+    /// Power-cut backup: started, waiting for the phone, over.
+    PowerCut,
+    /// A wired port of the settings has a router behind it: taken off the hotspot's ports.
+    WiredPort,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,9 +89,12 @@ pub struct Notifier {
     link_was_up: bool,
     /// The last link notice was a "down" one (so the next Up is announced).
     link_down_told: bool,
+    offline_told: bool,
     hotspot: Option<(bool, Instant)>,
     hotspot_was_up_since: Option<Instant>,
     hotspot_down_told: bool,
+    /// Told that the hotspot stopped for lack of internet (`Status::waiting_for_source`).
+    waiting_told: bool,
     lid_faults: BTreeSet<String>,
     /// Hotspot devices online at the last observation (mac → name); `None` until the first one (quiet start).
     present: Option<std::collections::BTreeMap<String, String>>,
@@ -93,6 +107,8 @@ pub struct Notifier {
     data_warn_bytes: u64,
     data_warned_day: Option<String>,
     quiet_until: Option<Instant>,
+    /// Power-cut backup at the last observation (`None` until the first one: quiet start).
+    backup: Option<BackupView>,
 }
 
 impl Notifier {
@@ -114,6 +130,16 @@ impl Notifier {
         self.queue.iter().cloned().collect()
     }
 
+    /// Add a MAC to `seen` (true if it was new); a full list stays as it is.
+    fn remember(&mut self, mac: &str) -> bool {
+        if self.seen.contains(mac) || self.seen.len() >= MAX_SEEN {
+            return false;
+        }
+        self.seen.insert(mac.to_owned());
+        self.seen_dirty = true;
+        true
+    }
+
     /// New devices were added to `seen` since the last call.
     pub fn take_seen_dirty(&mut self) -> bool {
         std::mem::take(&mut self.seen_dirty)
@@ -127,23 +153,38 @@ impl Notifier {
         }
     }
 
+    /// A wired port of the settings turned out to lead to a router.
+    pub fn port_leads_to_router(&mut self, port: &str, unix_ms: u64) {
+        self.push(
+            unix_ms,
+            NoticeKind::WiredPort,
+            format!("{port} is connected to a router"),
+            "It can bring this Mac the internet, but it is no longer one of the hotspot's own ports. Set it again in Settings when a device is behind it.",
+        );
+    }
+
     /// Returns true when a notice was added.
     pub fn observe(&mut self, s: &Status, now: Instant, unix_ms: u64) -> bool {
         let before = self.queue.len();
+        self.observe_backup(s, unix_ms);
+        self.observe_waiting(s, unix_ms);
+        self.observe_data(s, unix_ms);
         let running = matches!(s.state, Some(RouterState::Running) | Some(RouterState::Degraded(_)));
         if !running {
             // Routing off (by the user): forget link/hotspot history so turning it back on is quiet.
             self.link = None;
             self.hotspot = None;
             self.link_down_told = false;
+            self.offline_told = false;
             self.hotspot_down_told = false;
             self.hotspot_was_up_since = None;
             self.present = None;
-            return false;
+            return self.queue.len() != before;
         }
 
         // ---- phone link
         let l = link_of(s);
+        let own = s.active_source.as_deref().filter(|x| matches!(*x, "ethernet" | "wifi"));
         let since = match self.link {
             Some((prev, t)) if prev == l => t,
             _ => {
@@ -162,13 +203,15 @@ impl Notifier {
                 self.link_was_up = true;
             }
             Link::Holding => {}
+            // the hotspot stops soon, and `observe_waiting` tells (or the phone is back by then, and nothing happened)
+            Link::Absent if own.is_none() && s.settings.as_ref().is_some_and(|x| x.stop_without_source) => {}
             Link::Absent if settled && self.link_was_up && !self.link_down_told => {
-                self.push(
-                    unix_ms,
-                    NoticeKind::PhoneDisconnected,
-                    "Phone disconnected",
-                    "The Mac is back on its own Wi-Fi; the hotspot stays on and reconnects when the phone is back.",
-                );
+                let body = match own {
+                    Some("ethernet") => "The hotspot now uses the cable to the router.",
+                    Some(_) => "The internet now comes over this Mac's own Wi-Fi.",
+                    None => "The hotspot stays on, but has no internet until the phone is back.",
+                };
+                self.push(unix_ms, NoticeKind::PhoneDisconnected, "Phone disconnected", body);
                 self.link_down_told = true;
             }
             Link::TetheringOff if settled && !self.link_down_told => {
@@ -197,6 +240,26 @@ impl Notifier {
             _ => {}
         }
 
+        // ---- the phone is there, its internet is not
+        let offline = s.faults.contains(&Fault::PhoneNoInternet);
+        match l {
+            Link::Up if offline && !self.offline_told && !waking => {
+                self.push(
+                    unix_ms,
+                    NoticeKind::PhoneNoInternet,
+                    "The phone has no internet",
+                    "It is connected, but nothing comes back through it. Check its signal, mobile data and data balance.",
+                );
+                self.offline_told = true;
+            }
+            Link::Up if !offline && self.offline_told => {
+                self.push(unix_ms, NoticeKind::PhoneInternetBack, "The phone's internet is back", "Everything works again.");
+                self.offline_told = false;
+            }
+            Link::Up | Link::Holding => {}
+            _ => self.offline_told = false,
+        }
+
         // ---- hotspot (Internet Sharing's bridge)
         let up = s.lan.as_ref().is_some_and(|x| x.bridge_present);
         let hs_since = match self.hotspot {
@@ -217,12 +280,21 @@ impl Notifier {
             && self.hotspot_was_up_since.is_some_and(|t| hs_since.saturating_duration_since(t) >= SETTLE)
             && !self.hotspot_down_told
         {
-            self.push(
-                unix_ms,
-                NoticeKind::HotspotDown,
-                "Hotspot is off",
-                "Internet Sharing is off. Switch it on from Lanloom's menu (Internet Sharing) to bring it back.",
-            );
+            let faults = match &s.state {
+                Some(RouterState::Degraded(f)) => f.as_slice(),
+                _ => s.faults.as_slice(),
+            };
+            let why = if faults.contains(&Fault::SharingStarting) {
+                "Internet Sharing stopped on its own. Lanloom is restarting it; devices reconnect by themselves."
+            } else if faults.contains(&Fault::SharingPausedForWifi) {
+                "The Mac's own internet now comes over its Wi-Fi, so the Wi-Fi hotspot is paused. It comes back when the \
+                 phone does."
+            } else if faults.contains(&Fault::SharingNoPorts) {
+                "None of the ports Internet Sharing shares to is plugged in. It comes back when one is."
+            } else {
+                "Internet Sharing is off. Switch it on from Lanloom's menu (Internet Sharing) to bring it back."
+            };
+            self.push(unix_ms, NoticeKind::HotspotDown, "Hotspot is off", why);
             self.hotspot_down_told = true;
             self.hotspot_was_up_since = None;
         }
@@ -233,9 +305,7 @@ impl Notifier {
         if !up || waking {
             self.present = None;
             for d in s.devices.iter().filter(|d| d.online) {
-                if self.seen.insert(d.mac.clone()) {
-                    self.seen_dirty = true;
-                }
+                self.remember(&d.mac);
             }
             return self.finish_lid_and_count(s, unix_ms, before);
         }
@@ -246,11 +316,9 @@ impl Notifier {
         let before_online = self.present.take().unwrap_or_default();
         for d in s.devices.iter().filter(|d| d.online) {
             let ip = d.ip.as_deref().map(|i| format!(" ({i})")).unwrap_or_default();
-            let new = self.seen.insert(d.mac.clone());
-            if new {
-                self.seen_dirty = true;
-            }
-            if quiet || first_run || before_online.contains_key(&d.mac) {
+            let full = self.seen.len() >= MAX_SEEN && !self.seen.contains(&d.mac);
+            let new = self.remember(&d.mac);
+            if quiet || first_run || full || before_online.contains_key(&d.mac) {
                 continue;
             }
             if new {
@@ -261,14 +329,19 @@ impl Notifier {
         }
         if !quiet {
             for (mac, name) in &before_online {
-                if !now_online.contains_key(mac) {
+                // never announced as joined (the seen list was full): not announced as leaving either
+                if !now_online.contains_key(mac) && self.seen.contains(mac) {
                     self.push(unix_ms, NoticeKind::DeviceLeft, format!("{name} left"), format!("{name} disconnected from the hotspot."));
                 }
             }
         }
         self.present = Some(now_online);
 
-        // ---- daily data warning (once per day)
+        self.finish_lid_and_count(s, unix_ms, before)
+    }
+
+    /// Daily data warning, once per day. Also with Routing or the hotspot off: this Mac can use the phone's data then too.
+    fn observe_data(&mut self, s: &Status, unix_ms: u64) {
         if self.data_warn_bytes > 0
             && let Some(t) = &s.traffic
             && t.today_mobile_bytes >= self.data_warn_bytes
@@ -284,8 +357,52 @@ impl Notifier {
             );
             self.data_warned_day = Some(today);
         }
+    }
 
-        self.finish_lid_and_count(s, unix_ms, before)
+    /// Power-cut backup, told whether routing runs or not.
+    fn observe_backup(&mut self, s: &Status, unix_ms: u64) {
+        let Some(was) = self.backup.replace(s.backup).filter(|b| *b != s.backup) else { return };
+        let on_ac = s.power.is_some_and(|p| p.on_ac);
+        // (while Lanloom itself changes the sharing, it may be off for a moment)
+        let sharing_off = s.sharing_on == Some(false) && !s.sharing_applying;
+        let (title, body) = match (was, s.backup) {
+            (_, BackupView::Sharing) if sharing_off => {
+                ("Power cut: Internet Sharing is off", "Switch Internet Sharing on in Lanloom's menu to share the phone's internet.")
+            }
+            (_, BackupView::WaitingForPhone) if sharing_off => (
+                "Power cut: the phone is missing",
+                "Plug it into this Mac, turn on USB tethering, and switch Internet Sharing on in Lanloom's menu.",
+            ),
+            (_, BackupView::Sharing) => {
+                ("Power cut: sharing the phone's internet", "The hotspot is starting. It stops by itself once the power has been back for 3 minutes.")
+            }
+            (_, BackupView::WaitingForPhone) => {
+                ("Power cut: the phone is missing", "Plug it into this Mac and turn on USB tethering; the hotspot then starts by itself.")
+            }
+            // (on battery it was the user who stopped it)
+            (BackupView::Sharing, _) if on_ac => ("Power is back", "Sharing stopped; this Mac returns to your Wi-Fi."),
+            _ => return,
+        };
+        self.push(unix_ms, NoticeKind::PowerCut, title, body);
+    }
+
+    /// The hotspot stopped because there is nothing to share, and started again. (Routing switched on without a source:
+    /// the menu says so.)
+    fn observe_waiting(&mut self, s: &Status, unix_ms: u64) {
+        let hotspot_was_up = self.hotspot.is_some_and(|(up, _)| up);
+        if s.waiting_for_source {
+            if hotspot_was_up && !self.waiting_told {
+                self.push(
+                    unix_ms,
+                    NoticeKind::HotspotDown,
+                    "Hotspot is off: no internet to share",
+                    "It starts again by itself when a phone or a cable brings internet. Until then this Mac can use Wi-Fi itself.",
+                );
+                self.waiting_told = true;
+            }
+        } else if std::mem::take(&mut self.waiting_told) && s.enabled && s.settings.as_ref().is_some_and(|x| x.stop_without_source) {
+            self.push(unix_ms, NoticeKind::HotspotUp, "Hotspot is starting", "There is internet to share again.");
+        }
     }
 
     /// Lid-closed-mode revert notices; returns whether any notice was added during this observation.
@@ -350,6 +467,85 @@ mod tests {
     }
 
     #[test]
+    fn a_hotspot_that_stops_without_internet_says_so_once() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        let settings = crate::settings::Settings { stop_without_source: true, ..Default::default() };
+        let on = |s: Status| Status { enabled: true, settings: Some(settings.clone()), ..s };
+        let waiting = || on(Status { state: Some(RouterState::Off), waiting_for_source: true, ..Default::default() });
+        let gone = || on(st(None, vec![Fault::PhoneAbsent], true));
+        assert!(run(&mut n, t, 0, &waiting()).is_empty(), "switched on without a source: the menu says it");
+        assert!(run(&mut n, t, 5, &on(st(UP, vec![], false))).is_empty());
+        assert!(run(&mut n, t, 20, &on(st(UP, vec![], true))).is_empty());
+        assert!(run(&mut n, t, 30, &gone()).is_empty());
+        assert!(run(&mut n, t, 60, &gone()).is_empty(), "one message, and only if it does stop");
+        assert_eq!(run(&mut n, t, 90, &waiting()), [NoticeKind::HotspotDown]);
+        assert!(run(&mut n, t, 200, &waiting()).is_empty());
+        assert_eq!(run(&mut n, t, 300, &on(st(UP, vec![], false))), [NoticeKind::HotspotUp]);
+        assert!(run(&mut n, t, 320, &on(st(UP, vec![], true))).is_empty());
+        // Routing switched off while it waits: the user did that
+        run(&mut n, t, 400, &waiting());
+        assert!(run(&mut n, t, 410, &Status { state: Some(RouterState::Off), settings: Some(settings.clone()), ..Default::default() }).is_empty());
+    }
+
+    #[test]
+    fn a_lost_phone_is_told_with_what_carries_the_hotspot_now() {
+        for (source, says) in [(None, "no internet until"), (Some("ethernet"), "the cable"), (Some("wifi"), "own Wi-Fi")] {
+            let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+            let t = Instant::now();
+            run(&mut n, t, 0, &st(UP, vec![], true));
+            let now = Status { active_source: source.map(Into::into), ..st(None, vec![], true) };
+            run(&mut n, t, 20, &now);
+            assert_eq!(run(&mut n, t, 26, &now), [NoticeKind::PhoneDisconnected]);
+            assert!(n.notices().last().unwrap().body.contains(says), "{:?}", n.notices().last());
+        }
+    }
+
+    #[test]
+    fn a_phone_without_internet_is_told_once_and_a_blink_is_not_its_return() {
+        let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+        let t = Instant::now();
+        let off = || vec![Fault::PhoneNoInternet];
+        run(&mut n, t, 0, &st(UP, vec![], true));
+        assert_eq!(run(&mut n, t, 60, &st(UP, off(), true)), [NoticeKind::PhoneNoInternet]);
+        assert!(run(&mut n, t, 62, &st(UP, off(), true)).is_empty());
+        assert!(run(&mut n, t, 64, &st(HOLD, vec![Fault::PhoneLinkHolding], true)).is_empty());
+        assert!(run(&mut n, t, 66, &st(UP, off(), true)).is_empty());
+        assert_eq!(run(&mut n, t, 90, &st(UP, vec![], true)), [NoticeKind::PhoneInternetBack]);
+        // the phone is unplugged while offline: that is told, and a new one starts afresh
+        assert_eq!(run(&mut n, t, 100, &st(UP, off(), true)), [NoticeKind::PhoneNoInternet]);
+        run(&mut n, t, 110, &st(None, vec![Fault::PhoneAbsent], true));
+        assert_eq!(run(&mut n, t, 120, &st(None, vec![Fault::PhoneAbsent], true)), [NoticeKind::PhoneDisconnected]);
+        assert_eq!(run(&mut n, t, 130, &st(UP, vec![], true)), [NoticeKind::PhoneConnected]);
+    }
+
+    #[test]
+    fn power_cut_notices_say_what_happens_and_what_is_missing() {
+        let told = |sharing_on: Option<bool>, applying: bool, views: &[(BackupView, bool)]| {
+            let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
+            let t = Instant::now();
+            for (i, (view, on_ac)) in views.iter().enumerate() {
+                let mut s = st(UP, vec![], false);
+                (s.backup, s.sharing_on, s.sharing_applying) = (*view, sharing_on, applying);
+                s.power = Some(crate::ipc::PowerView { on_ac: *on_ac, ..Default::default() });
+                run(&mut n, t, i as u64, &s);
+            }
+            n.notices().iter().filter(|x| x.kind == NoticeKind::PowerCut).map(|x| format!("{}. {}", x.title, x.body)).collect::<Vec<_>>()
+        };
+        use BackupView::*;
+        let t = told(Some(true), false, &[(Ready, true), (NotReady, false), (WaitingForPhone, false), (Sharing, false), (Sharing, true), (NotReady, true), (Ready, true)]);
+        assert_eq!(t.len(), 3, "{t:?}");
+        assert!(t[0].contains("phone is missing") && t[1].contains("hotspot is starting") && t[2].contains("Power is back"));
+        // Internet Sharing is off: nothing would start, and saying so is the only useful thing
+        let t = told(Some(false), false, &[(Ready, true), (WaitingForPhone, false), (Sharing, false)]);
+        assert!(t.len() == 2 && t.iter().all(|x| x.contains("Internet Sharing") && !x.contains("by itself") && !x.contains("is starting")), "{t:?}");
+        // off only for a moment, by Lanloom's own change
+        assert!(told(Some(false), true, &[(Ready, true), (Sharing, false)])[0].contains("hotspot is starting"));
+        // the user stopped it; a broker that starts in the middle repeats nothing
+        assert_eq!(told(Some(true), false, &[(Sharing, false), (NotReady, false)]).len(), 0);
+    }
+
+    #[test]
     fn phone_held_by_another_app_is_told_once_and_not_as_a_disconnect() {
         let mut n = Notifier::new(BTreeSet::from(["x".to_string()]));
         let t = Instant::now();
@@ -400,6 +596,23 @@ mod tests {
         let off = Status { state: Some(RouterState::Off), ..Default::default() };
         assert!(run(&mut n, t, 10, &off).is_empty());
         assert!(run(&mut n, t, 100, &off).is_empty());
+    }
+
+    #[test]
+    fn a_mac_cycling_client_cannot_grow_the_seen_list_or_flood_notices() {
+        let dev = |i: usize| DeviceView { mac: format!("02:00:00:00:{:02x}:{:02x}", i / 256, i % 256), name: "x".into(), online: true, ..Default::default() };
+        let full: BTreeSet<String> = (0..MAX_SEEN).map(|i| format!("seen-{i}")).collect();
+        let mut n = Notifier::new(full);
+        let t = Instant::now();
+        let mut s = st(UP, vec![], true);
+        run(&mut n, t, 0, &s);
+        for i in 0..50 {
+            s.devices = vec![dev(i)];
+            let k = run(&mut n, t, 1 + i as u64, &s);
+            assert!(k.is_empty(), "no joined / left notices for MACs it cannot remember: {k:?}");
+        }
+        assert_eq!(n.seen.len(), MAX_SEEN, "the list does not grow");
+        assert!(!n.take_seen_dirty(), "nothing to rewrite on disk");
     }
 
     #[test]
@@ -507,8 +720,11 @@ mod tests {
         assert_eq!(run(&mut n, t, 1, &with(1_000_000_001, "2026-12-08")), vec![NoticeKind::DataWarning]);
         assert!(run(&mut n, t, 2, &with(2_000_000_000, "2026-12-08")).is_empty(), "once a day");
         assert_eq!(run(&mut n, t, 3, &with(1_500_000_000, "2026-12-09")), vec![NoticeKind::DataWarning]);
+        let mut off = with(1_500_000_000, "2026-12-10");
+        off.state = Some(RouterState::Off);
+        assert_eq!(run(&mut n, t, 4, &off), vec![NoticeKind::DataWarning], "Routing off, the Mac online through the phone");
         n.set_data_warning_mb(0);
-        assert!(run(&mut n, t, 4, &with(9_000_000_000, "2026-12-10")).is_empty(), "off");
+        assert!(run(&mut n, t, 5, &with(9_000_000_000, "2026-12-11")).is_empty(), "off");
     }
 
     #[test]

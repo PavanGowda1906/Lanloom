@@ -1,9 +1,10 @@
 //! IPC server (PLAN.md §5.1): length-prefixed JSON, closed enums, per-connection rate limit, peer authorization for
 //! mutating requests, read-only status socket, push subscriptions.
 
+use std::collections::HashMap;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use router_core::ipc::{Decoder, ErrorCode, Request, Response, Status, encode};
@@ -50,12 +51,63 @@ pub struct ServerCtx {
     pub events: broadcast::Sender<Status>,
 }
 
+/// Connections served at once per socket (the app needs two or three): more are closed at once, so a local
+/// process opening thousands cannot exhaust the root broker's file descriptors.
+pub const MAX_CONNECTIONS: usize = 32;
+/// Of those, for one user (root excepted): another account cannot take every slot and lock the app out.
+pub const MAX_PER_USER: usize = 12;
+/// A read-only connection that neither asks nor subscribes for this long is closed.
+pub const IDLE_READONLY: Duration = Duration::from_secs(30);
+
+/// One user's open connection; counted until dropped.
+struct UserSlot(Arc<Mutex<HashMap<u32, usize>>>, u32);
+
+impl UserSlot {
+    fn take(open: &Arc<Mutex<HashMap<u32, usize>>>, uid: u32) -> Option<Self> {
+        let mut m = open.lock().unwrap_or_else(|p| p.into_inner());
+        let n = m.entry(uid).or_insert(0);
+        if uid != 0 && *n >= MAX_PER_USER {
+            return None;
+        }
+        *n += 1;
+        Some(Self(Arc::clone(open), uid))
+    }
+}
+
+impl Drop for UserSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
 pub async fn serve(listener: UnixListener, ctx: ServerCtx) {
+    let users = Arc::new(Mutex::new(HashMap::new()));
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((s, _)) => {
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    tracing::debug!("connection refused: {MAX_CONNECTIONS} already open");
+                    drop(s);
+                    continue;
+                };
+                let uid = s.peer_cred().map_or(u32::MAX, |c| c.uid());
+                let Some(user) = UserSlot::take(&users, uid) else {
+                    tracing::debug!("connection refused: user {uid} already has {MAX_PER_USER} open");
+                    continue;
+                };
                 let c = ctx.clone();
-                tokio::spawn(async move { connection(s, c).await });
+                tokio::spawn(async move {
+                    connection(s, c).await;
+                    drop(user);
+                    drop(permit);
+                });
             }
             Err(e) => {
                 tracing::warn!("accept: {e}");
@@ -71,14 +123,18 @@ fn err(code: ErrorCode, m: &str) -> Response {
 
 async fn connection(stream: UnixStream, ctx: ServerCtx) {
     let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-    let peer = ctx.auth.identify(stream.as_raw_fd());
+    // The code-signature check can take a while: off the async workers, so slow checks cannot stall the broker.
+    // (`stream` outlives the blocking call, so the fd stays valid.)
+    let fd = stream.as_raw_fd();
+    let auth = Arc::clone(&ctx.auth);
+    let peer = tokio::task::spawn_blocking(move || auth.identify(fd)).await.ok().flatten();
     let may_mutate = peer.as_ref().is_some_and(|p| ctx.auth.may_mutate(p));
     // Every status this connection gets (answers and pushed events) is redacted unless the peer is root or the
     // console user: other local accounts only learn whether the router is up.
     let read_all = peer.as_ref().is_some_and(|p| ctx.auth.may_read_all(p));
     let (mut rd, mut wr) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<Response>(64);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(r) = out_rx.recv().await {
             let r = match r {
                 Response::Status(s) if !read_all => Response::Status(s.redacted()),
@@ -95,10 +151,19 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
     let mut rl = RateLimit::new(40, 20);
     let mut buf = vec![0u8; 8192];
     let mut subscribed = false;
+    let mut forwarder: Option<tokio::task::JoinHandle<()>> = None;
     'conn: loop {
-        let n = match rd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let read = rd.read(&mut buf);
+        let n = if ctx.readonly && !subscribed {
+            match tokio::time::timeout(IDLE_READONLY, read).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break, // closed, error, or idle
+            }
+        } else {
+            match read.await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            }
         };
         dec.feed(&buf[..n]);
         loop {
@@ -128,7 +193,7 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
                 subscribed = true;
                 let mut ev = ctx.events.subscribe();
                 let tx = out_tx.clone();
-                tokio::spawn(async move {
+                forwarder = Some(tokio::spawn(async move {
                     loop {
                         match ev.recv().await {
                             Ok(s) => {
@@ -140,7 +205,7 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
                             Err(_) => return,
                         }
                     }
-                });
+                }));
             }
             let (rtx, rrx) = oneshot::channel();
             if ctx.core.send(CoreMsg::Request { conn, req, reply: rtx }).await.is_err() {
@@ -153,6 +218,12 @@ async fn connection(stream: UnixStream, ctx: ServerCtx) {
         }
     }
     let _ = ctx.core.send(CoreMsg::Disconnected(conn)).await;
+    // Its slot is free again now, not at the next status change; a peer that does not read the last answers gets 5 s.
+    if let Some(f) = forwarder {
+        f.abort();
+    }
     drop(out_tx);
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+        writer.abort();
+    }
 }

@@ -1,0 +1,54 @@
+name: Something does not work
+description: A problem with Lanloom on your Mac
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please look at [Troubleshooting](https://github.com/PavanGowda1906/Lanloom/blob/main/docs/troubleshooting.md) first.
+        Issues are public. **Remove device names, addresses and serial numbers** from what you paste. Report security problems [privately](https://github.com/PavanGowda1906/Lanloom/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include what the Lanloom menu says.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be repeated?
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Air M2, macOS 15.2
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version, if a phone is involved
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where does the internet come from?
+      options: [Phone over USB, Cable to a router, This Mac's Wi-Fi, Not sure]
+  - type: input
+    id: ports
+    attributes:
+      label: What do you share to?
+      placeholder: Wi-Fi hotspot, a USB Ethernet adapter, an Arduino UNO Q
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options: [scripts/install.sh, DMG, scripts/router.sh without installing]
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Status line
+      description: 'The output of `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd --status`. It contains your hotspot''s name; replace it if you like.'
+      render: text

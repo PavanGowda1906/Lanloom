@@ -60,16 +60,7 @@ impl DevicePrefs {
 
     /// Atomic write (temp file + rename), so a crash never leaves a half-written file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
-    }
-
-    pub fn is_blocked(&self, mac: &[u8; 6]) -> bool {
-        self.blocked.contains(&mac_str(mac))
+        crate::files::save(path, &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 
     pub fn set_blocked(&mut self, mac: &[u8; 6], blocked: bool) {

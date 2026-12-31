@@ -47,8 +47,10 @@ pub fn status_line(s: &router_core::ipc::Status) -> String {
         None => "-".into(),
     };
     let faults: Vec<String> = s.faults.iter().map(|f| format!("{f:?}")).collect();
+    // "unreadable": the broker has no Full Disk Access (Hotspot Settings needs it)
+    let hotspot = s.hotspot.as_ref().map_or_else(|| "unreadable".to_owned(), |h| format!("{:?} ch {}", h.ssid, h.channel));
     format!(
-        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} source={} nat={} dns={} lan=[{lan}] devices={}/{} blocked={} lid={} faults=[{}]",
+        "state={state} routing={} lease={} phone=[{phone}] mac_uplink={} source={} nat={} dns={} lan=[{lan}] hotspot=[{hotspot}] devices={}/{} blocked={} lid={} faults=[{}]",
         if s.enabled { "on" } else { "off" },
         if s.lease_held { "held" } else { "none" },
         if s.uplink_installed { "phone" } else { "as-before" },
@@ -121,6 +123,42 @@ pub fn make_private(state_dir: &str, log: &str) {
             tracing::warn!("making {path} private: {e}");
         }
     }
+}
+
+/// The log is moved to `lanloomd.log.1` when it is longer than this, so the two together stay below about twice as much.
+/// Nothing else trims it, and a fault that repeats every few seconds for weeks would fill the disk.
+pub const MAX_LOG: u64 = 10_000_000;
+
+/// Trim the log this process writes to (`log`, opened by launchd) if it is `path` and longer than `max`. The file itself
+/// stays: launchd opened it, and the helper process and the next `--verify-power` write to it as well. `true` = trimmed.
+pub fn trim_log(log: &std::fs::File, path: &Path, max: u64) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let mine = log.metadata()?;
+    if !mine.is_file() || mine.len() <= max {
+        return Ok(false);
+    }
+    let there = std::fs::symlink_metadata(path)?;
+    if (there.dev(), there.ino()) != (mine.dev(), mine.ino()) {
+        return Ok(false); // (run by hand, its output going somewhere else)
+    }
+    // Always write at the end, wherever that is now: otherwise the next line would leave a hole of the old length.
+    // SAFETY: `log` is an open file; F_GETFL / F_SETFL only read and set its flags.
+    unsafe {
+        let flags = libc::fcntl(log.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(log.as_raw_fd(), libc::F_SETFL, flags | libc::O_APPEND) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    if let Err(e) = std::fs::copy(path, &old) {
+        // the disk is full: the room is worth more than the old lines
+        let _ = std::fs::remove_file(&old);
+        tracing::warn!("keeping the old log: {e}");
+    }
+    log.set_len(0)?;
+    Ok(true)
 }
 
 /// Bind a Unix socket path (removing a stale file first) with the given mode and owner.
@@ -201,5 +239,38 @@ mod tests {
         assert!(!l.contains('\n'));
         assert!(l.starts_with("state=degraded routing=on lease=held phone=[feth0 10.136.188.36/24 gw 10.136.188.61] mac_uplink=phone"), "{l}");
         assert!(l.contains("faults=[SharingOff]"));
+    }
+
+    #[test]
+    fn the_log_is_trimmed_and_goes_on_at_its_start() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("lanloom-log-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, old) = (d.join("lanloomd.log"), d.join("lanloomd.log.1"));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut log = std::fs::OpenOptions::new().write(true).open(&path).unwrap(); // without O_APPEND: the harder case
+        for round in 1..=3 {
+            assert!(!trim_log(&log, &path, 100).unwrap(), "short: left alone");
+            log.write_all(format!("round {round}\n").as_bytes()).unwrap();
+            log.write_all(&[b'x'; 200]).unwrap();
+            assert!(trim_log(&log, &path, 100).unwrap());
+            assert!(std::fs::read_to_string(&old).unwrap().starts_with(&format!("round {round}\n")));
+            assert_eq!(std::fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o600, "still private");
+            log.write_all(b"next\n").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"next\n", "no hole, nothing lost");
+            log.set_len(0).unwrap();
+        }
+        // not the file this process writes to: never touched
+        std::fs::write(d.join("other"), [b'y'; 500]).unwrap();
+        log.write_all(&[b'x'; 200]).unwrap();
+        assert!(!trim_log(&log, &d.join("other"), 100).unwrap());
+        assert_eq!(std::fs::metadata(d.join("other")).unwrap().len(), 500);
+        // the old lines cannot be kept: the log is trimmed all the same
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        assert!(trim_log(&log, &path, 100).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(d);
     }
 }

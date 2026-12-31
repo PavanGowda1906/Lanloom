@@ -14,9 +14,20 @@ pub enum Fault {
     /// Lanloom cannot open it. Only the user can end it (quit or retire that program).
     PhoneInUse(String),
     PhoneLinkError(String),
+    /// The phone is connected, but nothing comes back from the internet through it (see `internet`). Informational:
+    /// only the phone can change it.
+    PhoneNoInternet,
     CarrierMissing,
     SharingOff,
+    /// Internet Sharing's upstream ("Share your connection from") is not TetherSource: Lanloom re-points it.
     SharingNeedsReselect,
+    /// Internet Sharing is switched on but not running: Lanloom restarts it (with backoff). Informational.
+    SharingStarting,
+    /// Internet Sharing is switched on but none of its ports exists (adapter unplugged). Informational.
+    SharingNoPorts,
+    /// Internet Sharing is switched on but left stopped: its Wi-Fi hotspot would take the Wi-Fi the Mac's own
+    /// internet comes over (source: Wi-Fi). Informational.
+    SharingPausedForWifi,
     MemberMissing(String),
     AliasMissing,
     DnsPortBusy(u32),
@@ -29,6 +40,8 @@ pub enum Fault {
     VpnActive,
     /// "Share from: Wi-Fi" is chosen but the Mac is not connected to a Wi-Fi network (or the Wi-Fi is the hotspot).
     NoWifiUplink,
+    /// "Share from: Ethernet" is chosen but no wired port has a router behind it.
+    NoEthernetUplink,
     BackendError(String),
 }
 
@@ -36,18 +49,9 @@ impl Fault {
     /// Informational faults don't make the router `Degraded` on their own.
     pub fn is_informational(&self) -> bool {
         // Internet Sharing off is a choice (the menu switch): the Mac itself is still online.
-        matches!(self, Fault::PhoneLinkHolding | Fault::VpnActive | Fault::SharingOff)
-    }
-    /// Needs a user action button rather than auto-repair.
-    pub fn needs_user(&self) -> bool {
         matches!(
             self,
-            Fault::PhoneTetheringOff
-                | Fault::PhoneInUse(_)
-                | Fault::SharingOff
-                | Fault::SharingNeedsReselect
-                | Fault::FirewallHooksMissing
-                | Fault::DnsPortBusy(_)
+            Fault::PhoneLinkHolding | Fault::PhoneNoInternet | Fault::VpnActive | Fault::SharingOff | Fault::SharingStarting | Fault::SharingNoPorts | Fault::SharingPausedForWifi
         )
     }
 }

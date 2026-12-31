@@ -90,6 +90,22 @@ pub fn service_order(out: &str) -> Vec<(String, String, String, bool)> {
     v
 }
 
+/// `networksetup -listallhardwareports` → (hardware port, device). Also ports without a network service.
+pub fn hardware_ports(out: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut name = None;
+    for l in out.lines().map(str::trim) {
+        if let Some(n) = l.strip_prefix("Hardware Port: ") {
+            name = Some(n.to_owned());
+        } else if let Some(dev) = l.strip_prefix("Device: ")
+            && let Some(n) = name.take()
+        {
+            v.push((n, dev.to_owned()));
+        }
+    }
+    v
+}
+
 /// Is this hardware port a wired Ethernet port (not Wi-Fi, a bridge, loopback, or a phone's tether port)?
 pub fn is_ethernet_port(hw: &str, dev: &str) -> bool {
     let h = hw.to_ascii_lowercase();
@@ -215,6 +231,14 @@ mod tests {
         assert_eq!(s[5], ("TetherSource".into(), "Loopback".into(), "lo0".into(), false));
         let eth: Vec<&str> = s.iter().filter(|(_, h, d, _)| is_ethernet_port(h, d)).map(|(_, _, d, _)| d.as_str()).collect();
         assert_eq!(eth, vec!["en11", "en5"], "no Wi-Fi, phone tether port, bridge or loopback");
+    }
+
+    #[test]
+    fn hardware_ports_with_and_without_a_service() {
+        let out = "\nHardware Port: Ethernet Adapter (en3)\nDevice: en3\nEthernet Address: 02:00:00:00:00:03\n\nHardware Port: UNO Q\nDevice: en13\nEthernet Address: 02:55:4e:4f:51:02\n\nVLAN Configurations\n===================\n";
+        let want = [("Ethernet Adapter (en3)", "en3"), ("UNO Q", "en13")].map(|(n, d)| (n.to_owned(), d.to_owned()));
+        assert_eq!(hardware_ports(out), want);
+        assert!(hardware_ports("Device: en1\nHardware Port: x\n").is_empty());
     }
 
     #[test]

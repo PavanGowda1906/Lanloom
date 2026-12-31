@@ -8,13 +8,14 @@
 # Options (environment):  PLACEMENT=broker   run the phone-link engine in the root broker instead of the data plane
 #
 # What it does:
-#   1. read-only preflight: pf hooks, TetherSource, Internet Sharing, bridge100, en11, legacy com.user.macnat
+#   1. read-only preflight: pf hooks, TetherSource, Internet Sharing, bridge100, legacy com.user.macnat
 #   2. sweeps a feth pair leaked by an earlier phone_link_probe run (ours only, by journal)
 #   3. temporary config (unsigned build → client signature check off; the control socket stays owned by you, 0600)
 #   4. macOS Application Firewall on → allows lanloom-dataplane (hotspot clients' DNS) for this run only
 #   5. starts lanloomd, then the menu bar app as you; prints a status line whenever it changes
 #   6. on exit: app quit, broker SIGTERM (full teardown), firewall exception removed, then verifies:
-#      no new feth pair, no pf anchor rules, no uplink keys, TetherSource / en11 / forwarding / SleepDisabled as before
+#      no new feth pair, no pf anchor rules, no uplink keys, TetherSource / forwarding / SleepDisabled as before
+#      (LANLOOM_CHECK_PORT=enN: also that this wired port has its address back)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="${LANLOOM_APP:-$ROOT/build/Lanloom.app}"
@@ -66,15 +67,16 @@ if echo "$NATPLIST" | grep -q 'Enabled = 1'; then
   say "   Internet Sharing: ON (PrimaryService $(echo "$NATPLIST" | awk -F'= ' '/PrimaryService/{gsub(/[";]/,"",$2); print $2; exit}'))"
 else
   say "   Internet Sharing: OFF — the Mac itself still gets the phone's internet; for the hotspot turn it on in"
-  say "     System Settings › General › Sharing › Internet Sharing (share TetherSource, to Wi-Fi + the en11 port)"
+  say "     System Settings › General › Sharing › Internet Sharing (to Wi-Fi and/or a wired port)"
 fi
 if ifconfig bridge100 >/dev/null 2>&1; then
   say "   bridge100: present, members: $(ifconfig bridge100 | awk '/member:/{printf "%s ", $2}')"
 else
   say "   bridge100: absent (Internet Sharing not running)"
 fi
-EN11_BEFORE="$(ifaddr en11)"
-say "   en11 (deb): ${EN11_BEFORE:-no IPv4 address}"
+PORT="${LANLOOM_CHECK_PORT:-}"
+PORT_BEFORE=""
+[ -z "$PORT" ] || { PORT_BEFORE="$(ifaddr "$PORT")"; say "   $PORT: ${PORT_BEFORE:-no IPv4 address}"; }
 say "   Mac default route: $(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
 if launchctl print-disabled system 2>/dev/null | grep -q '"com.user.macnat" => enabled'; then
   say "   !! com.user.macnat is still enabled at boot (it replaces pf on the next reboot): run sudo scripts/retire-legacy.sh"
@@ -174,7 +176,10 @@ cleanup() {
   esac
   if [ "$t" = disabled ] || [ "$t" = "$TS_BEFORE" ]; then check "TetherSource disabled, never deleted ($t)" ok
   else check "TetherSource disabled, never deleted" "now $t (before $TS_BEFORE)"; fi
-  e="$(ifaddr en11)"; [ "$e" = "$EN11_BEFORE" ] && check "en11 address unchanged (${e:-none})" ok || check "en11 address unchanged" "before ${EN11_BEFORE:-none} now ${e:-none}"
+  if [ -n "$PORT" ]; then
+    e="$(ifaddr "$PORT")"
+    [ "$e" = "$PORT_BEFORE" ] && check "$PORT address unchanged (${e:-none})" ok || check "$PORT address unchanged" "before ${PORT_BEFORE:-none} now ${e:-none}"
+  fi
   f="$(sysctl -n net.inet.ip.forwarding 2>/dev/null)"; [ "$f" = "$FWD_BEFORE" ] && check "ip forwarding restored ($f)" ok || check "ip forwarding restored" "before $FWD_BEFORE now $f"
   s="$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')"; [ "$s" = "$SLEEP_BEFORE" ] && check "SleepDisabled unchanged (${s:-0})" ok || check "SleepDisabled unchanged" "before $SLEEP_BEFORE now $s"
   w="$(ifconfig awdl0 2>/dev/null | head -1 | grep -q '<UP' && echo up || echo down)"

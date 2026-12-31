@@ -570,7 +570,6 @@ name = "net-services"
 version = "0.1.0"
 dependencies = [
  "hickory-proto",
- "thiserror",
  "tokio",
  "tracing",
 ]

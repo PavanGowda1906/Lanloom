@@ -1,0 +1,1840 @@
+[
+  {
+    "type": "hello",
+    "version": 1
+  },
+  {
+    "type": "ok"
+  },
+  {
+    "type": "status",
+    "state": null,
+    "faults": [],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "status",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "sharing",
+    "waiting_for_source": true
+  },
+  {
+    "type": "status",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": null,
+    "faults": [
+      {
+        "kind": "phone_absent"
+      },
+      {
+        "kind": "phone_tethering_off"
+      },
+      {
+        "kind": "phone_link_holding"
+      },
+      {
+        "kind": "phone_in_use",
+        "detail": "AndroidTether (pid 526)"
+      },
+      {
+        "kind": "phone_link_error",
+        "detail": "detail \"x\""
+      },
+      {
+        "kind": "phone_no_internet"
+      },
+      {
+        "kind": "carrier_missing"
+      },
+      {
+        "kind": "sharing_off"
+      },
+      {
+        "kind": "sharing_needs_reselect"
+      },
+      {
+        "kind": "sharing_starting"
+      },
+      {
+        "kind": "sharing_no_ports"
+      },
+      {
+        "kind": "sharing_paused_for_wifi"
+      },
+      {
+        "kind": "member_missing",
+        "detail": "en11"
+      },
+      {
+        "kind": "alias_missing"
+      },
+      {
+        "kind": "dns_port_busy",
+        "detail": 4242
+      },
+      {
+        "kind": "firewall_tampered"
+      },
+      {
+        "kind": "firewall_hooks_missing"
+      },
+      {
+        "kind": "battery_cutoff"
+      },
+      {
+        "kind": "thermal_revert"
+      },
+      {
+        "kind": "vpn_active"
+      },
+      {
+        "kind": "no_wifi_uplink"
+      },
+      {
+        "kind": "no_ethernet_uplink"
+      },
+      {
+        "kind": "backend_error",
+        "detail": "detail \"x\""
+      }
+    ],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "off"
+    },
+    "faults": [
+      {
+        "kind": "phone_absent"
+      },
+      {
+        "kind": "phone_tethering_off"
+      },
+      {
+        "kind": "phone_link_holding"
+      },
+      {
+        "kind": "phone_in_use",
+        "detail": "AndroidTether (pid 526)"
+      },
+      {
+        "kind": "phone_link_error",
+        "detail": "detail \"x\""
+      },
+      {
+        "kind": "phone_no_internet"
+      },
+      {
+        "kind": "carrier_missing"
+      },
+      {
+        "kind": "sharing_off"
+      },
+      {
+        "kind": "sharing_needs_reselect"
+      },
+      {
+        "kind": "sharing_starting"
+      },
+      {
+        "kind": "sharing_no_ports"
+      },
+      {
+        "kind": "sharing_paused_for_wifi"
+      },
+      {
+        "kind": "member_missing",
+        "detail": "en11"
+      },
+      {
+        "kind": "alias_missing"
+      },
+      {
+        "kind": "dns_port_busy",
+        "detail": 4242
+      },
+      {
+        "kind": "firewall_tampered"
+      },
+      {
+        "kind": "firewall_hooks_missing"
+      },
+      {
+        "kind": "battery_cutoff"
+      },
+      {
+        "kind": "thermal_revert"
+      },
+      {
+        "kind": "vpn_active"
+      },
+      {
+        "kind": "no_wifi_uplink"
+      },
+      {
+        "kind": "no_ethernet_uplink"
+      },
+      {
+        "kind": "backend_error",
+        "detail": "detail \"x\""
+      }
+    ],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "starting"
+    },
+    "faults": [
+      {
+        "kind": "phone_absent"
+      },
+      {
+        "kind": "phone_tethering_off"
+      },
+      {
+        "kind": "phone_link_holding"
+      },
+      {
+        "kind": "phone_in_use",
+        "detail": "AndroidTether (pid 526)"
+      },
+      {
+        "kind": "phone_link_error",
+        "detail": "detail \"x\""
+      },
+      {
+        "kind": "phone_no_internet"
+      },
+      {
+        "kind": "carrier_missing"
+      },
+      {
+        "kind": "sharing_off"
+      },
+      {
+        "kind": "sharing_needs_reselect"
+      },
+      {
+        "kind": "sharing_starting"
+      },
+      {
+        "kind": "sharing_no_ports"
+      },
+      {
+        "kind": "sharing_paused_for_wifi"
+      },
+      {
+        "kind": "member_missing",
+        "detail": "en11"
+      },
+      {
+        "kind": "alias_missing"
+      },
+      {
+        "kind": "dns_port_busy",
+        "detail": 4242
+      },
+      {
+        "kind": "firewall_tampered"
+      },
+      {
+        "kind": "firewall_hooks_missing"
+      },
+      {
+        "kind": "battery_cutoff"
+      },
+      {
+        "kind": "thermal_revert"
+      },
+      {
+        "kind": "vpn_active"
+      },
+      {
+        "kind": "no_wifi_uplink"
+      },
+      {
+        "kind": "no_ethernet_uplink"
+      },
+      {
+        "kind": "backend_error",
+        "detail": "detail \"x\""
+      }
+    ],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "stopping"
+    },
+    "faults": [
+      {
+        "kind": "phone_absent"
+      },
+      {
+        "kind": "phone_tethering_off"
+      },
+      {
+        "kind": "phone_link_holding"
+      },
+      {
+        "kind": "phone_in_use",
+        "detail": "AndroidTether (pid 526)"
+      },
+      {
+        "kind": "phone_link_error",
+        "detail": "detail \"x\""
+      },
+      {
+        "kind": "phone_no_internet"
+      },
+      {
+        "kind": "carrier_missing"
+      },
+      {
+        "kind": "sharing_off"
+      },
+      {
+        "kind": "sharing_needs_reselect"
+      },
+      {
+        "kind": "sharing_starting"
+      },
+      {
+        "kind": "sharing_no_ports"
+      },
+      {
+        "kind": "sharing_paused_for_wifi"
+      },
+      {
+        "kind": "member_missing",
+        "detail": "en11"
+      },
+      {
+        "kind": "alias_missing"
+      },
+      {
+        "kind": "dns_port_busy",
+        "detail": 4242
+      },
+      {
+        "kind": "firewall_tampered"
+      },
+      {
+        "kind": "firewall_hooks_missing"
+      },
+      {
+        "kind": "battery_cutoff"
+      },
+      {
+        "kind": "thermal_revert"
+      },
+      {
+        "kind": "vpn_active"
+      },
+      {
+        "kind": "no_wifi_uplink"
+      },
+      {
+        "kind": "no_ethernet_uplink"
+      },
+      {
+        "kind": "backend_error",
+        "detail": "detail \"x\""
+      }
+    ],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "degraded",
+      "faults": [
+        {
+          "kind": "phone_absent"
+        },
+        {
+          "kind": "phone_tethering_off"
+        },
+        {
+          "kind": "phone_link_holding"
+        },
+        {
+          "kind": "phone_in_use",
+          "detail": "AndroidTether (pid 526)"
+        },
+        {
+          "kind": "phone_link_error",
+          "detail": "detail \"x\""
+        },
+        {
+          "kind": "phone_no_internet"
+        },
+        {
+          "kind": "carrier_missing"
+        },
+        {
+          "kind": "sharing_off"
+        },
+        {
+          "kind": "sharing_needs_reselect"
+        },
+        {
+          "kind": "sharing_starting"
+        },
+        {
+          "kind": "sharing_no_ports"
+        },
+        {
+          "kind": "sharing_paused_for_wifi"
+        },
+        {
+          "kind": "member_missing",
+          "detail": "en11"
+        },
+        {
+          "kind": "alias_missing"
+        },
+        {
+          "kind": "dns_port_busy",
+          "detail": 4242
+        },
+        {
+          "kind": "firewall_tampered"
+        },
+        {
+          "kind": "firewall_hooks_missing"
+        },
+        {
+          "kind": "battery_cutoff"
+        },
+        {
+          "kind": "thermal_revert"
+        },
+        {
+          "kind": "vpn_active"
+        },
+        {
+          "kind": "no_wifi_uplink"
+        },
+        {
+          "kind": "no_ethernet_uplink"
+        },
+        {
+          "kind": "backend_error",
+          "detail": "detail \"x\""
+        }
+      ]
+    },
+    "faults": [
+      {
+        "kind": "phone_absent"
+      },
+      {
+        "kind": "phone_tethering_off"
+      },
+      {
+        "kind": "phone_link_holding"
+      },
+      {
+        "kind": "phone_in_use",
+        "detail": "AndroidTether (pid 526)"
+      },
+      {
+        "kind": "phone_link_error",
+        "detail": "detail \"x\""
+      },
+      {
+        "kind": "phone_no_internet"
+      },
+      {
+        "kind": "carrier_missing"
+      },
+      {
+        "kind": "sharing_off"
+      },
+      {
+        "kind": "sharing_needs_reselect"
+      },
+      {
+        "kind": "sharing_starting"
+      },
+      {
+        "kind": "sharing_no_ports"
+      },
+      {
+        "kind": "sharing_paused_for_wifi"
+      },
+      {
+        "kind": "member_missing",
+        "detail": "en11"
+      },
+      {
+        "kind": "alias_missing"
+      },
+      {
+        "kind": "dns_port_busy",
+        "detail": 4242
+      },
+      {
+        "kind": "firewall_tampered"
+      },
+      {
+        "kind": "firewall_hooks_missing"
+      },
+      {
+        "kind": "battery_cutoff"
+      },
+      {
+        "kind": "thermal_revert"
+      },
+      {
+        "kind": "vpn_active"
+      },
+      {
+        "kind": "no_wifi_uplink"
+      },
+      {
+        "kind": "no_ethernet_uplink"
+      },
+      {
+        "kind": "backend_error",
+        "detail": "detail \"x\""
+      }
+    ],
+    "enabled": false,
+    "lease_held": false,
+    "lid_mode": false,
+    "airdrop_paused": false,
+    "active_source": null,
+    "sharing_ports": [],
+    "sharing_on": null,
+    "sharing_applying": false,
+    "sharing_error": null,
+    "phone": null,
+    "uplink_installed": false,
+    "firewall_applied": false,
+    "dns_running": false,
+    "seq": 0,
+    "power": null,
+    "lan": null,
+    "vpn_active": false,
+    "dataplane_restarts": 0,
+    "devices": [],
+    "hotspot": null,
+    "traffic": null,
+    "settings": null,
+    "phones": [],
+    "phone_name": null,
+    "ethernet_ports": [],
+    "engine_placement": null,
+    "notices": [],
+    "backup": "off",
+    "waiting_for_source": false
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "off",
+    "waiting_for_source": true
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "not_ready",
+    "waiting_for_source": true
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "ready",
+    "waiting_for_source": true
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "waiting_for_phone",
+    "waiting_for_source": true
+  },
+  {
+    "type": "event",
+    "state": {
+      "state": "running"
+    },
+    "faults": [],
+    "enabled": true,
+    "lease_held": true,
+    "lid_mode": true,
+    "airdrop_paused": true,
+    "active_source": "phone",
+    "sharing_ports": [
+      {
+        "ifname": "en0",
+        "name": "Wi-Fi",
+        "wifi": true,
+        "present": true,
+        "shared": true
+      },
+      {
+        "ifname": "en11",
+        "name": "USB 10/100 LAN",
+        "wifi": false,
+        "present": false,
+        "shared": false
+      }
+    ],
+    "sharing_on": true,
+    "sharing_applying": true,
+    "sharing_error": "Internet Sharing did not start",
+    "phone": {
+      "ifname": "feth0",
+      "addr": "10.136.188.1",
+      "gateway": "10.136.188.61",
+      "holding": false
+    },
+    "uplink_installed": true,
+    "firewall_applied": true,
+    "dns_running": true,
+    "seq": 18446744073709551615,
+    "power": {
+      "battery_percent": 79,
+      "on_ac": false,
+      "thermal_critical": true,
+      "cutoff_percent": 20
+    },
+    "lan": {
+      "bridge_present": true,
+      "ap_active": true,
+      "members": [
+        "ap1",
+        "en11"
+      ],
+      "wired": [
+        {
+          "ifname": "en11",
+          "bridged": true,
+          "present": true
+        }
+      ]
+    },
+    "vpn_active": true,
+    "dataplane_restarts": 4294967295,
+    "devices": [
+      {
+        "mac": "02:00:00:00:00:02",
+        "name": "Device 2 🛰",
+        "announced_name": "device-2",
+        "custom_name": false,
+        "ip": "192.168.2.2",
+        "online": true,
+        "idle_secs": 100,
+        "wired": false,
+        "blocked": false
+      },
+      {
+        "mac": "02:00:00:00:00:03",
+        "name": "Device 3 🛰",
+        "announced_name": null,
+        "custom_name": true,
+        "ip": "192.168.2.3",
+        "online": true,
+        "idle_secs": 150,
+        "wired": false,
+        "blocked": true
+      },
+      {
+        "mac": "02:00:00:00:00:04",
+        "name": "Device 4 🛰",
+        "announced_name": "device-4",
+        "custom_name": false,
+        "ip": null,
+        "online": false,
+        "idle_secs": 4294967295,
+        "wired": true,
+        "blocked": false
+      }
+    ],
+    "hotspot": {
+      "ssid": "example",
+      "channel": 149,
+      "security": "WPA2/WPA3 Personal",
+      "sharing_on": true
+    },
+    "traffic": {
+      "mobile_down_bps": 23400000,
+      "mobile_up_bps": 1100000,
+      "hotspot_down_bps": 999,
+      "hotspot_up_bps": 640000,
+      "today_mobile_bytes": 1234567890,
+      "today_hotspot_bytes": 987654321,
+      "month_mobile_bytes": 18446744073709551615,
+      "days": [
+        {
+          "date": "2026-12-26",
+          "mobile_bytes": 1234567890,
+          "hotspot_bytes": 987654321
+        }
+      ]
+    },
+    "settings": {
+      "usb_serial": "PHONESERIAL01",
+      "hold_grace_secs": 30,
+      "dns_upstreams": [
+        "1.1.1.1",
+        "9.9.9.9"
+      ],
+      "phone_dns_fallback": true,
+      "lid_cutoff_percent": 20,
+      "daily_data_warning_mb": 0,
+      "wired_ports": [],
+      "local_names": [],
+      "pause_airdrop": false,
+      "uplink_source": "auto",
+      "allow_lan_to_mac": false,
+      "keep_mac_online": true,
+      "auto_lid": true,
+      "idle_sleep_minutes": 30,
+      "power_cut_backup": true,
+      "stop_without_source": true
+    },
+    "phones": [
+      {
+        "serial": "PHONESERIAL01",
+        "name": "Example Phone",
+        "tethering": true
+      }
+    ],
+    "phone_name": "Example Phone",
+    "ethernet_ports": [
+      {
+        "ifname": "en11",
+        "service": "LAN",
+        "hardware": "USB 10/100 LAN",
+        "present": true,
+        "ipv4": [
+          "192.168.2.1",
+          24
+        ],
+        "shared": false
+      },
+      {
+        "ifname": "en12",
+        "service": "LAN 2",
+        "hardware": "USB 10/100 LAN",
+        "present": false,
+        "ipv4": null,
+        "shared": false
+      }
+    ],
+    "engine_placement": "dataplane",
+    "notices": [
+      {
+        "id": 1798000000000000,
+        "kind": "phone_no_internet",
+        "title": "Title",
+        "body": "Body"
+      }
+    ],
+    "backup": "sharing",
+    "waiting_for_source": true
+  },
+  {
+    "type": "error",
+    "code": "bad_request",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "unauthorized",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "read_only",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "rate_limited",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "lease_held",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "not_lease_holder",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "not_confirmed",
+    "message": "why \"it\" failed"
+  },
+  {
+    "type": "error",
+    "code": "internal",
+    "message": "why \"it\" failed"
+  }
+]

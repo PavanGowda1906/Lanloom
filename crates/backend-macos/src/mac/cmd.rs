@@ -84,6 +84,7 @@ impl Guard {
                 }
                 Ok(())
             }
+            "pmset" if argv.len() == 2 && argv[1] == "sleepnow" => Ok(()),
             "pmset" => {
                 let ok = argv.iter().skip(1).all(|a| matches!(*a, "-a" | "-g" | "batt" | "therm" | "disablesleep" | "0" | "1"));
                 if ok { Ok(()) } else { deny("pmset outside disablesleep / status reads") }
@@ -199,6 +200,12 @@ mod tests {
         assert!(!ok(&["/sbin/ifconfig", "bridge100", "destroy"]));
         assert!(!ok(&["ifconfig", "feth0", "inet", "10.0.0.1"]));
         assert!(!ok(&["networksetup", "-removenetworkservice", "TetherSource"]));
+        // pmset: disablesleep and `sleepnow` only (the idle Mac with the lid already closed); no other setting
+        assert!(ok(&["pmset", "sleepnow"]));
+        assert!(!ok(&["pmset", "sleepnow", "-a"]));
+        assert!(!ok(&["pmset", "-a", "sleep", "0"]));
+        assert!(!ok(&["pmset", "-a", "hibernatemode", "0"]));
+        assert!(!ok(&["pmset", "schedule", "wake", "12/21/26 12:00:00"]));
         assert!(!ok(&["networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1"]));
         assert!(!ok(&["networksetup", "-ordernetworkservices", "Wi-Fi"]));
         assert!(!ok(&["route", "add", "-net", "0.0.0.0/1", "10.0.0.1"]));

@@ -176,7 +176,24 @@ mod dataplane {
         v.iter().map(|a| SocketAddr::new((*a).into(), 53)).collect()
     }
 
+    /// launchd starts daemons with 256 open files; many slow DNS lookups at once need more (one socket per server).
+    fn raise_file_limit() {
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid out and in pointers.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < 4096 {
+                l.rlim_cur = l.rlim_max.min(4096);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &l) != 0 {
+                    tracing::warn!("raising the open-file limit: {}", io::Error::last_os_error());
+                } else {
+                    tracing::info!("open-file limit raised to {}", l.rlim_cur);
+                }
+            }
+        }
+    }
+
     pub async fn run() -> io::Result<()> {
+        raise_file_limit();
         let fd: i32 = std::env::var("LANLOOM_CTL_FD").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         // SAFETY: the broker placed our end of the socketpair at this fd for us to own.
         let ctl = unsafe { OwnedFd::from_raw_fd(fd) };

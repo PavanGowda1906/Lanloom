@@ -52,6 +52,14 @@ impl<C: ControlChannel> Control<C> {
         Self { chan, next_id: 0, indications: Vec::new() }
     }
 
+    /// Only the last few are kept: a phone may send them without end.
+    fn indicate(&mut self, status: u32) {
+        if self.indications.len() >= 16 {
+            self.indications.remove(0);
+        }
+        self.indications.push(status);
+    }
+
     fn id(&mut self) -> u32 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.next_id
@@ -70,7 +78,7 @@ impl<C: ControlChannel> Control<C> {
                 ControlMsg::KeepAlive { request_id } => {
                     self.chan.send(&rndis::encode_keepalive_cmplt(request_id)).await?;
                 }
-                ControlMsg::IndicateStatus { status } => self.indications.push(status),
+                ControlMsg::IndicateStatus { status } => self.indicate(status),
                 m => {
                     let (id, status) = match &m {
                         ControlMsg::InitializeCmplt { request_id, status, .. }
@@ -127,7 +135,7 @@ impl<C: ControlChannel> Control<C> {
                 Ok(ControlMsg::KeepAlive { request_id }) => {
                     self.chan.send(&rndis::encode_keepalive_cmplt(request_id)).await?
                 }
-                Ok(ControlMsg::IndicateStatus { status }) => self.indications.push(status),
+                Ok(ControlMsg::IndicateStatus { status }) => self.indicate(status),
                 Ok(_) => {}
                 Err(e) => tracing::debug!("ignoring bad control message: {e}"),
             }

@@ -55,6 +55,8 @@ pub struct DhcpClient {
     seed: u32,
     st: St,
     lease: Option<Lease>,
+    /// Refusals (NAK) in a row, without an address in between.
+    refused: u32,
 }
 
 fn backoff(tries: u32) -> Duration {
@@ -64,7 +66,7 @@ fn backoff(tries: u32) -> Duration {
 impl DhcpClient {
     pub fn new(mac: Mac) -> Self {
         let seed = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x5bd1_e995;
-        Self { mac, xid: 0, seed, st: St::Idle, lease: None }
+        Self { mac, xid: 0, seed, st: St::Idle, lease: None, refused: 0 }
     }
 
     pub fn lease(&self) -> Option<&Lease> {
@@ -120,6 +122,7 @@ impl DhcpClient {
                 Some(l) => {
                     self.lease = Some(l.clone());
                     self.st = St::Bound;
+                    self.refused = 0;
                     Out { frames: vec![], event: Some(DhcpEvent::Bound(l)) }
                 }
                 None => Out::default(),
@@ -129,7 +132,17 @@ impl DhcpClient {
                 Some(DhcpType::Nak),
             ) => {
                 let had = self.lease.take().is_some();
-                let mut out = self.discover(now);
+                self.refused = self.refused.saturating_add(1);
+                let mut out = if self.refused <= 2 {
+                    self.discover(now)
+                } else {
+                    // A phone that offers addresses and refuses them again: asking at once would go round as fast as USB
+                    // can carry it. Ask again after 2, 4, 8 … s.
+                    self.new_xid();
+                    let tries = self.refused - 2;
+                    self.st = St::Selecting { tries, next: now + backoff(tries) };
+                    Out::default()
+                };
                 out.event = had.then_some(DhcpEvent::Lost);
                 out
             }
@@ -203,17 +216,30 @@ impl DhcpClient {
     }
 }
 
+/// Shortest lease honoured: a phone sending 0 or a few seconds would make the link renew (and root re-add the
+/// address and route) many times a second.
+const MIN_LEASE: Duration = Duration::from_secs(60);
+
 fn lease_from(m: &DhcpMsg, src_mac: Mac, src_ip: Ipv4Addr, now: Duration) -> Option<Lease> {
     let addr = m.yiaddr?;
     let server = m.server_id.unwrap_or(src_ip);
-    let lease = m.lease_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(DEFAULT_LEASE);
-    let t1 = m.t1_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(lease / 2);
-    let t2 = m.t2_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(lease * 7 / 8);
+    let lease = m.lease_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(DEFAULT_LEASE).max(MIN_LEASE);
+    let t1 = m.t1_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(lease / 2).clamp(MIN_LEASE / 2, lease);
+    let t2 = m.t2_secs.map(|s| Duration::from_secs(u64::from(s))).unwrap_or(lease * 7 / 8).clamp(t1, lease);
+    let prefix = m.subnet_mask.map(wire::mask_to_prefix).unwrap_or(24);
+    let gateway = m.routers.first().copied().unwrap_or(server);
+    let dns = match platform::check_phone_lease(addr, prefix, gateway, &m.dns) {
+        Ok(d) => d,
+        Err(why) => {
+            tracing::warn!("phone DHCP: refusing the offered network ({why})");
+            return None;
+        }
+    };
     Some(Lease {
         addr,
-        prefix: m.subnet_mask.map(wire::mask_to_prefix).unwrap_or(24),
-        gateway: m.routers.first().copied().unwrap_or(server),
-        dns: m.dns.clone(),
+        prefix,
+        gateway,
+        dns,
         server,
         server_mac: src_mac,
         lease,

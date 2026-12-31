@@ -17,6 +17,8 @@ edition = "2024"
 license = "MIT"
 publish = false
 version = "0.1.0"
+# hickory-proto needs it; scripts/install.sh reads this line
+rust-version = "1.88"
 
 [workspace.dependencies]
 platform = { path = "crates/platform" }

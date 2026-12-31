@@ -1,11 +1,9 @@
-# Build Lanloom on every push to main and publish it as a GitHub Release with a DMG.
-# Builds are ad-hoc signed (no Apple Developer ID, not notarized): see README › Install › Option B.
+# Build Lanloom and publish it as a GitHub Release with a DMG. Only when started by hand, from main:
+# Actions › release › Run workflow, or `gh workflow run release.yml`. Pushes and merges never publish anything.
+# Builds are ad-hoc signed (no Apple Developer ID, not notarized): see docs/install.md › The DMG.
 name: release
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:
@@ -17,6 +15,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-15   # Apple Silicon runner: the app is built for arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -46,6 +45,7 @@ jobs:
         run: |
           cargo test --workspace --locked
           scripts/clippy.sh
+          swift test --package-path macos/Lanloom
 
       - name: Build app
         env:
@@ -75,4 +75,4 @@ jobs:
         run: |
           gh release create "v$VERSION" "Lanloom-$VERSION.dmg" "Lanloom-$VERSION.dmg.sha256" \
             --target "$GITHUB_SHA" --title "Lanloom $VERSION" --generate-notes \
-            --notes "Ad-hoc signed build (not notarized). First open: right-click › Open, or \`xattr -dr com.apple.quarantine /Applications/Lanloom.app\`. See the README for setup."
+            --notes "Installing from source is safer and recommended: https://github.com/$GITHUB_REPOSITORY#install. This DMG is ad-hoc signed and not notarized; read https://github.com/$GITHUB_REPOSITORY/blob/main/docs/install.md#the-dmg before using it."

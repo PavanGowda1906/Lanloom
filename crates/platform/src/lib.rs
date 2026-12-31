@@ -136,6 +136,41 @@ impl PhoneLinkSpec {
     }
 }
 
+/// The phone's DHCP answer is untrusted input that root turns into an interface address and a route: refuse what
+/// no tethering phone would hand out (loopback, multicast, reserved, link-local, broadcast, Lanloom's own carrier
+/// address, a prefix outside /8–/30, a gateway outside the subnet or equal to the address). Returns the DNS
+/// servers worth using (same rules, at most 4), or why the lease is refused.
+pub fn check_phone_lease(addr: Ipv4Addr, prefix: u8, gateway: Ipv4Addr, dns: &[Ipv4Addr]) -> std::result::Result<Vec<Ipv4Addr>, String> {
+    let host_ok = |a: Ipv4Addr| {
+        !(a.is_unspecified()
+            || a.is_loopback()
+            || a.is_multicast()
+            || a.is_broadcast()
+            || a.is_link_local()
+            || a.octets()[0] == 0
+            || a.octets()[0] >= 240
+            || a == Ipv4Addr::new(172, 20, 42, 42))
+    };
+    if !(8..=30).contains(&prefix) {
+        return Err(format!("prefix /{prefix}"));
+    }
+    if !host_ok(addr) {
+        return Err(format!("address {addr}"));
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let net = u32::from(addr) & mask;
+    let bcast = net | !mask;
+    let a = u32::from(addr);
+    if a == net || a == bcast {
+        return Err(format!("address {addr} is the network or broadcast address of /{prefix}"));
+    }
+    let g = u32::from(gateway);
+    if !host_ok(gateway) || gateway == addr || g & mask != net || g == net || g == bcast {
+        return Err(format!("gateway {gateway} for {addr}/{prefix}"));
+    }
+    Ok(dns.iter().copied().filter(|d| host_ok(*d)).take(4).collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PhoneLinkState {
     /// No device with the pinned serial.
@@ -231,7 +266,15 @@ pub enum CarrierHealth {
 pub enum LanFault {
     MemberMissing(String),
     AliasMissing,
+    /// Internet Sharing is switched off (its own switch): a choice, nothing to repair.
     SharingOff,
+    /// Internet Sharing is switched on but not running (no bridge): it stopped on its own (its upstream went away,
+    /// a wake, a crash). Repaired by restarting it. `uses_wifi`: the Wi-Fi is one of its ports (restarting it
+    /// turns the Wi-Fi into the hotspot, so not while the Mac's own internet comes over that Wi-Fi).
+    SharingStalled { uses_wifi: bool },
+    /// Internet Sharing is switched on, but none of the ports it shares to exists now (adapter unplugged): it can't
+    /// run until one comes back. Nothing to repair.
+    SharingNoPorts,
     DnsPortBusy(u32),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +309,17 @@ pub struct WifiUplink {
     pub ifname: String,
     pub addr: Ipv4Addr,
     pub prefix: u8,
+}
+
+/// A wired port of this Mac with a router behind it (a cable to the home router): a possible internet source, and never
+/// a port to join to the hotspot's network: two networks with a DHCP server each would become one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EthernetUplink {
+    pub ifname: String,
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    /// Selected in Internet Sharing ("To devices using"): macOS shares *to* it, so it cannot be the source.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +358,8 @@ pub struct LanClient {
 pub enum RepairAction {
     ReAddMember(String),
     RestoreAlias,
+    /// Internet Sharing is switched on but not running: point it at the carrier and restart it once. Returns
+    /// without waiting for it to come up (the next passes see the bridge).
     StartSharing,
 }
 
@@ -330,6 +386,7 @@ pub struct CarrierToken {
 /// Kernel NAT for LAN clients out of the phone link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NatSpec {
+    /// Empty: no way out yet. Only the rules for the LAN's own devices are loaded.
     pub ext_ifname: String,
     pub lan_cidrs: Vec<(Ipv4Addr, u8)>,
     /// The phone's tether subnet: LAN clients may not reach it.
@@ -349,6 +406,9 @@ pub struct FirewallPlan {
     pub lan_ifname: String,
     pub dns_redirect: Option<(SocketAddrV4, u16)>,
     pub nat: Option<NatSpec>,
+    /// Without `nat` (not sharing, the Mac online through the phone): guard this uplink interface only, so nothing
+    /// on the phone's side can open a connection to the Mac.
+    pub uplink_guard: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +549,12 @@ pub trait PlatformBackend: Send + Sync + 'static {
         None
     }
 
+    /// Does any of these servers on the internet answer over this interface? `None` = cannot be tried. Blocking (up to
+    /// 5 s): call from a blocking thread.
+    fn internet_reachable(&self, _ifname: &str, _servers: &[Ipv4Addr]) -> Option<bool> {
+        None
+    }
+
     // --- hotspot (Wi-Fi access point) settings ---
     fn hotspot_settings(&self) -> impl Future<Output = Result<Option<HotspotSettings>>> + Send {
         async { Ok(None) }
@@ -517,6 +583,23 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn internet_sharing_on(&self) -> Option<bool> {
         None
     }
+    /// Wired ports with a router behind them, in the order of the Mac's network services.
+    fn ethernet_uplinks(&self) -> Vec<EthernetUplink> {
+        Vec::new()
+    }
+    /// A router is behind this wired port, whatever kind of port it is (a phone that tethers is one). Never the Wi-Fi.
+    fn leads_to_router(&self, ifname: &str) -> bool {
+        self.ethernet_uplinks().iter().any(|e| e.ifname == ifname)
+    }
+    /// A bridge that exists and is not Internet Sharing's (virtual machines make `bridge1NN` interfaces too).
+    fn foreign_bridge(&self, _name: &str) -> bool {
+        false
+    }
+    /// The system's number for an interface (`None`: there is no such interface now). An adapter that was pulled out can come
+    /// back under the same name with another number.
+    fn interface_index(&self, _ifname: &str) -> Option<u32> {
+        None
+    }
     /// The Mac's Wi-Fi as a client with an IPv4 address (not while it is the hotspot's access point).
     fn wifi_uplink(&self) -> Option<WifiUplink> {
         None
@@ -541,9 +624,36 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn release_awake(&self, token: AwakeToken) -> Result<()>;
     fn ack_sleep(&self, ack: SleepAckToken) -> Result<()>;
     fn enable_lid_mode(&self, spec: &LidModeSpec) -> impl Future<Output = Result<()>> + Send;
+    /// Right after lid mode was turned off: if the lid is closed, closing it would sleep the Mac (no external
+    /// display in use) and nobody is typing, put it to sleep now (macOS does not re-check a lid that is already
+    /// closed). Ok(true) if it was sent to sleep.
+    fn sleep_if_lid_closed(&self) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
     fn disable_lid_mode(&self) -> impl Future<Output = Result<()>> + Send;
     /// `resume`: routing will start again right away (the user never stopped it). Then whatever keeps the LAN side
     /// up is left in place instead of being torn down and re-created: on macOS, disabling TetherSource makes
     /// Internet Sharing stop, so a broker restart must not do it.
     fn recover_from_crash(&self, resume: bool) -> impl Future<Output = Result<RecoveryReport>> + Send;
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn hostile_phone_leases_are_refused() {
+        let ip = Ipv4Addr::new;
+        assert_eq!(check_phone_lease(ip(10, 136, 188, 1), 24, ip(10, 136, 188, 61), &[ip(10, 136, 188, 61)]), Ok(vec![ip(10, 136, 188, 61)]));
+        assert!(check_phone_lease(ip(192, 168, 42, 129), 24, ip(192, 168, 42, 129), &[]).is_err(), "gateway = address");
+        assert!(check_phone_lease(ip(127, 0, 0, 2), 8, ip(127, 0, 0, 1), &[]).is_err(), "loopback");
+        assert!(check_phone_lease(ip(10, 0, 0, 5), 1, ip(10, 0, 0, 1), &[]).is_err(), "a /1 would swallow half the internet");
+        assert!(check_phone_lease(ip(10, 0, 0, 5), 24, ip(10, 0, 1, 1), &[]).is_err(), "gateway off the subnet");
+        assert!(check_phone_lease(ip(224, 0, 0, 5), 24, ip(224, 0, 0, 1), &[]).is_err(), "multicast");
+        assert!(check_phone_lease(ip(10, 0, 0, 0), 24, ip(10, 0, 0, 1), &[]).is_err(), "network address");
+        assert!(check_phone_lease(ip(172, 20, 42, 42), 24, ip(172, 20, 42, 1), &[]).is_err(), "Lanloom's carrier address");
+        let dns = [ip(127, 0, 0, 1), ip(0, 0, 0, 0), ip(8, 8, 8, 8), ip(224, 0, 0, 251), ip(1, 1, 1, 1), ip(9, 9, 9, 9), ip(8, 8, 4, 4), ip(4, 2, 2, 2)];
+        let kept = check_phone_lease(ip(10, 0, 0, 5), 24, ip(10, 0, 0, 1), &dns).unwrap();
+        assert_eq!(kept, vec![ip(8, 8, 8, 8), ip(1, 1, 1, 1), ip(9, 9, 9, 9), ip(8, 8, 4, 4)], "junk dropped, at most four");
+    }
 }

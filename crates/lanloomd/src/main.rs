@@ -3,6 +3,7 @@
 //!   lanloomd [--config /Library/Application Support/Lanloom/config.toml]
 //!   lanloomd --verify-power [--config …]   revert a journaled `disablesleep` if the broker is gone (every 10 min)
 //!   lanloomd --status [--config …]         print one status line from the running broker (any user)
+//!   lanloomd --check-config --config …     can this version use that file? Changes nothing (scripts/install.sh)
 //!
 //! Without a config file the defaults (this Mac, PLAN.md) are used. `LANLOOM_DEV=1` allows running as a normal user
 //! (IPC/state paths should then point somewhere writable via the config).
@@ -36,18 +37,31 @@ async fn main() -> std::process::ExitCode {
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1).cloned())
         .unwrap_or_else(|| "/Library/Application Support/Lanloom/config.toml".into());
+    let check_only = args.iter().any(|a| a == "--check-config");
     let cfg = if std::path::Path::new(&path).exists() {
         match Config::load(std::path::Path::new(&path)) {
             Ok(c) => c,
+            // The crash guard has to work just then: this config is why no broker is running.
+            Err(e) if args.iter().any(|a| a == "--verify-power") => {
+                tracing::warn!("config {path}: {e}; checking with the defaults");
+                Config::default()
+            }
             Err(e) => {
                 eprintln!("config {path}: {e}");
                 return ExitCode::from(2);
             }
         }
     } else {
+        if check_only {
+            eprintln!("config {path}: no such file");
+            return ExitCode::from(2);
+        }
         tracing::warn!("no config at {path}; using defaults");
         Config::default()
     };
+    if check_only {
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--status") {
         // Read-only, any user: one status line from the running broker (scripts/router.sh polls this).
         return match lanloomd::fetch_status(&cfg.ipc.status_socket) {
@@ -87,9 +101,22 @@ async fn main() -> std::process::ExitCode {
     if unsafe { libc::geteuid() } == 0 {
         lanloomd::make_private(&cfg.ipc.state_dir, lanloomd::LOG_PATH);
     }
+    // A thread of its own: copying a long log must not hold up the router.
+    std::thread::spawn(|| {
+        use std::os::fd::AsFd;
+        let Ok(log) = std::io::stderr().as_fd().try_clone_to_owned().map(std::fs::File::from) else { return };
+        loop {
+            if let Err(e) = lanloomd::trim_log(&log, std::path::Path::new(lanloomd::LOG_PATH), lanloomd::MAX_LOG) {
+                tracing::debug!("trimming the log: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(600));
+        }
+    });
 
     let backend = Arc::new(
-        MacBackend::new(cfg.ipc.state_dir.clone()).with_watch_ifnames(cfg.lan.wired.iter().map(|w| w.ifname.clone()).collect()),
+        MacBackend::new(cfg.ipc.state_dir.clone())
+            .with_watch_ifnames(cfg.lan.wired.iter().map(|w| w.ifname.clone()).collect())
+            .with_never_use(cfg.phone.never_use.clone()),
     );
     let (events, _) = broadcast::channel(32);
     let (core_tx, core_rx) = mpsc::channel(64);
@@ -139,7 +166,12 @@ async fn main() -> std::process::ExitCode {
     let pb = Arc::clone(&backend);
     let power = Box::new(move || {
         let f = pb.power_facts();
-        PowerFacts { battery_percent: f.battery_percent, on_ac: f.on_ac, thermal_critical: f.thermal_critical }
+        PowerFacts {
+            battery_percent: f.battery_percent,
+            on_ac: f.on_ac,
+            thermal_critical: f.thermal_critical,
+            thermal_emergency: f.thermal_emergency,
+        }
     });
     let (sd_tx, sd_rx) = watch::channel(false);
     tokio::spawn(async move {

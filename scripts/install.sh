@@ -11,12 +11,15 @@
 #      "/Library/Application Support/Lanloom/signing" (created if missing). Its private key is never in your login
 #      keychain: a program running as you cannot sign as Lanloom and pass the broker's check.
 #   2. build build/Lanloom.app (scripts/make-app.sh), then sign it with sudo codesign from that keychain
-#   3. pin the app's designated requirement (certificate leaf hash) in the broker config, require_signature = true
+#   3. pin the app's designated requirement (certificate leaf hash) in the broker config, require_signature = true.
+#      An installed config keeps its other settings; the new service checks the file before anything is replaced
 #   4. install /Applications/Lanloom.app (owned by root), "/Library/Application Support/Lanloom/config.toml"
 #   5. allow lanloom-dataplane in the Application Firewall (hotspot clients' DNS)
 #   6. broker daemon: Path 1 SMAppService (needs your approval in Login Items); if macOS refuses the self-signed
 #      daemon, Path 3: admin-installed LaunchDaemon under /Library (same binaries, copied)
 #   7. Launch at Login for the app, start it, verify the broker answers and the app holds the lease
+#
+# An update that does not start is undone: the version that was installed before is put back (Path 3 installs).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIGN_ID="${SIGN_ID:-Lanloom Local Dev}"
@@ -80,12 +83,28 @@ if [ "${1:-}" = --uninstall ]; then
     sudo "$ALF" --remove "$b" >/dev/null 2>&1
   done
   sudo rm -rf "$P3BIN" "$DEST"
-  say "   removed $DEST and $P3BIN (the broker's stop already disabled TetherSource and restored en11)"
+  say "   removed $DEST and $P3BIN (the service undid its own network changes when it stopped; TetherSource stays, disabled)"
   say "   kept: $CONF and /var/db/lanloom (delete by hand if you want them gone)"
   exit 0
 fi
 
 say "== Lanloom install ($TS) — log: $LOGDIR/install.log"
+# What a build needs, checked before anything is asked or changed.
+missing=""
+need() { say "!! $1"; missing=1; }
+[ "$(uname -s)" = Darwin ] || die "this installer is for macOS"
+[ "$(uname -m)" = arm64 ] || say "!! Lanloom is only tested on Apple Silicon; this Mac reports $(uname -m)"
+[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || need "macOS 13 or later is needed (this is $(sw_vers -productVersion))"
+xcode-select -p >/dev/null 2>&1 || need "Xcode Command Line Tools are missing:  xcode-select --install"
+if command -v cargo >/dev/null 2>&1; then
+  RUST_MIN="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml")"
+  RUST_HAVE="$(cargo --version | awk '{print $2}')"
+  [ "$(printf '%s\n%s\n' "$RUST_MIN" "$RUST_HAVE" | sort -V | head -1)" = "$RUST_MIN" ] \
+    || need "Rust $RUST_MIN or later is needed (this is $RUST_HAVE):  rustup update stable"
+else
+  need "Rust is missing: install it from https://rustup.rs, then open a new terminal"
+fi
+[ -z "$missing" ] || die "nothing was changed; run this again once the above is there"
 if launchctl print-disabled system 2>/dev/null | grep -q '"com.user.macnat" => enabled'; then
   say "!! com.user.macnat is still enabled at boot: it replaces pf on reboot. Run first:  sudo scripts/retire-legacy.sh"
   ask "   Continue anyway?" || exit 1
@@ -145,30 +164,73 @@ esac
 # ------------------------------------------------------------------------------------------- 3+4. install
 say "-- 3. install $DEST and $CONF (sudo)"
 sudo -v || die "sudo needed"
-quit_app
-sudo ditto "$APP" "$DEST" && own_root "$DEST" || die "copy to /Applications failed"
-codesign --verify --deep --strict "$DEST" || die "installed copy does not verify"
 TMPC="$(mktemp)"
-# deploy/config.local.toml (not in git: your own serials, never_use, …) wins over the example
-BASECFG="$ROOT/deploy/config.example.toml"; [ -f "$ROOT/deploy/config.local.toml" ] && BASECFG="$ROOT/deploy/config.local.toml"
+# deploy/config.local.toml (not in git: your own serials, never_use, …) wins, then the installed config with your
+# edits in it, then the example.
+BASECFG="$ROOT/deploy/config.example.toml"
+[ -f "$CONF" ] && BASECFG="$CONF"
+[ -f "$ROOT/deploy/config.local.toml" ] && BASECFG="$ROOT/deploy/config.local.toml"
 /usr/bin/python3 - "$BASECFG" "$TMPC" "$DR" <<'PY'
 import sys
 src, dst, dr = sys.argv[1:4]
-out = []
-for l in open(src).read().splitlines():
-    if l.startswith("client_requirement"):
-        l = "client_requirement = '%s'   # pinned by scripts/install.sh" % dr
-    elif l.startswith("require_signature"):
-        l = "require_signature = true"
-    out.append(l)
+pins = ["client_requirement = '%s'   # pinned by scripts/install.sh" % dr, "require_signature = true"]
+# Both lines are taken out wherever they are and written once, right under [ipc].
+out = [l for l in open(src).read().splitlines()
+       if l.split("=")[0].strip() not in ("client_requirement", "require_signature")]
+at = next((i for i, l in enumerate(out) if l.split("#")[0].strip() == "[ipc]"), None)
+if at is None:
+    out += ["", "[ipc]"]
+    at = len(out) - 1
+out[at + 1:at + 1] = pins
 open(dst, "w").write("\n".join(out) + "\n")
 PY
-sudo mkdir -p "$SUP"
-if [ -f "$CONF" ]; then
-  sudo cp "$CONF" "$CONF.bak-$TS"
-  say "   existing config backed up: $CONF.bak-$TS (your [phone]/[lan] edits: merge them back if you had any)"
+[ -s "$TMPC" ] || die "could not write the new config; nothing was changed"
+# The service refuses to start with a config it cannot read, so ask the new one before replacing anything.
+"$APP/Contents/Resources/bin/lanloomd" --check-config --config "$TMPC" 2>&1 | tee -a "$LOGDIR/install.log"
+[ "${PIPESTATUS[0]}" = 0 ] || { rm -f "$TMPC"; die "the new version cannot use $BASECFG (see above); nothing was changed"; }
+say "   config: based on $BASECFG"
+
+# What is installed now, kept until the new version runs.
+PREV="$SUP/previous"
+sudo rm -rf "$PREV"
+if path3_installed && [ -d "$DEST" ] && [ -d "$P3BIN" ]; then
+  sudo mkdir -p "$PREV" && sudo chmod 700 "$PREV" && sudo ditto "$DEST" "$PREV/Lanloom.app" \
+    && sudo ditto "$P3BIN" "$PREV/bin" || die "could not keep a copy of the installed version; nothing was changed"
+  if [ -f "$CONF" ]; then sudo cp "$CONF" "$PREV/config.toml" || die "could not keep a copy of $CONF; nothing was changed"; fi
 fi
-sudo install -m 0644 -o root -g wheel "$TMPC" "$CONF" && rm -f "$TMPC"
+put_back() {
+  sudo test -d "$PREV/bin" || return 1
+  say "   putting the version that was installed before back"
+  sudo rm -rf "$DEST" "$P3BIN"
+  sudo ditto "$PREV/Lanloom.app" "$DEST" && sudo ditto "$PREV/bin" "$P3BIN" || return 1
+  if sudo test -f "$PREV/config.toml"; then sudo install -m 0644 -o root -g wheel "$PREV/config.toml" "$CONF" || return 1; fi
+  sudo launchctl kickstart -k system/dev.lanloom.broker >/dev/null 2>&1
+  open "$DEST"
+  wait_broker 15
+}
+# For every failure from here on: "nothing was changed" is no longer true.
+fail_update() {
+  if put_back; then sudo rm -rf "$PREV"; die "$1 — the previous version is back and running"; fi
+  if sudo test -d "$PREV"; then die "$1 — the previous version is kept in $PREV"; fi
+  die "$1"
+}
+BROKERBIN="$DEST/Contents/Resources/bin/lanloomd"
+wait_broker() { local i=0; while [ $i -lt "$1" ]; do status_ok "$BROKERBIN" && return 0; sleep 1; i=$((i+1)); done; return 1; }
+
+quit_app
+sudo ditto "$APP" "$DEST" && own_root "$DEST" || fail_update "copy to /Applications failed"
+if ! codesign --verify --deep --strict "$DEST" 2>/dev/null; then
+  # a file the new version no longer has is still there from the old one: copy into an empty place
+  sudo rm -rf "$DEST" && sudo ditto "$APP" "$DEST" && own_root "$DEST" || fail_update "copy to /Applications failed"
+  codesign --verify --deep --strict "$DEST" || fail_update "installed copy does not verify"
+fi
+sudo mkdir -p "$SUP"
+if [ -f "$CONF" ] && ! cmp -s "$TMPC" "$CONF"; then
+  sudo cp "$CONF" "$CONF.bak-$TS"
+  say "   the config changed; the one before is $CONF.bak-$TS"
+fi
+sudo install -m 0644 -o root -g wheel "$TMPC" "$CONF" || fail_update "could not write $CONF"
+rm -f "$TMPC"
 say "   config: changes over IPC only from programs signed with this certificate (its key is root-only)"
 
 # ------------------------------------------------------------------------------------------- 5. firewall
@@ -179,14 +241,13 @@ if "$ALF" --getglobalstate 2>/dev/null | grep -q enabled; then
 fi
 
 # ------------------------------------------------------------------------------------------- 6. daemon
-BROKERBIN="$DEST/Contents/Resources/bin/lanloomd"
-wait_broker() { local i=0; while [ $i -lt "$1" ]; do status_ok "$BROKERBIN" && return 0; sleep 1; i=$((i+1)); done; return 1; }
 say "-- 6. broker daemon"
 if path3_installed; then
   say "   Path 3 daemon already installed: updating its binaries"
-  sudo mkdir -p "$P3BIN" && sudo ditto "$DEST/Contents/Resources/bin" "$P3BIN" && own_root "$P3BIN" || die "copy binaries failed"
+  sudo mkdir -p "$P3BIN" && sudo ditto "$DEST/Contents/Resources/bin" "$P3BIN" && own_root "$P3BIN" || fail_update "copy binaries failed"
   sudo launchctl kickstart -k system/dev.lanloom.broker >/dev/null 2>&1
-  wait_broker 15 || die "broker did not answer after update (sudo tail /var/log/lanloomd.log)"
+  wait_broker 15 || fail_update "the new version did not start (sudo tail /var/log/lanloomd.log)"
+  sudo rm -rf "$PREV"
   [ -x "$ALF" ] && sudo "$ALF" --add "$P3BIN/lanloom-dataplane" >/dev/null 2>&1 && sudo "$ALF" --unblockapp "$P3BIN/lanloom-dataplane" >/dev/null 2>&1
   MODE="Path 3 (LaunchDaemon in /Library)"
 else
@@ -274,7 +335,7 @@ say "   the app at login, then routing resumes on its own. Uninstall: scripts/in
 if [ "${NEWCERT:-0}" = 1 ]; then
   say ""
   say "   New signing certificate: macOS ties Full Disk Access to it. Grant it to the service once more"
-  say "   (README › First-time setup, step 3), or Hotspot Settings stays greyed out."
+  say "   (docs/install.md › Full Disk Access), or Hotspot Settings stays greyed out."
 fi
 if security find-identity -p codesigning "$KC" 2>/dev/null | grep -q "\"$SIGN_ID\""; then
   say ""

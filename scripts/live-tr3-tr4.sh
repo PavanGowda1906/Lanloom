@@ -15,7 +15,7 @@
 # Logs: ${LANLOOM_LOG_ROOT:-$HOME/lanloom-logs}/tr34-<timestamp>/ (chowned to $SUDO_USER at the end).
 set -u
 
-SERIAL="${LANLOOM_PHONE_SERIAL:?set LANLOOM_PHONE_SERIAL to the phone's USB serial}"
+SERIAL="${LANLOOM_PHONE_SERIAL:?set LANLOOM_PHONE_SERIAL to the USB serial of the phone}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROBE="$ROOT/target/release/examples/phone_link_probe"
 BRINGUP_SECS=1800

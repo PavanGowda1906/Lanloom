@@ -31,6 +31,8 @@ pub struct DataplaneProc {
     local_names: Option<Vec<(String, Ipv4Addr)>>,
     /// LAN subnets allowed to query (live; also given to a restarted data plane).
     allowed: Option<Vec<(Ipv4Addr, u8)>>,
+    /// Serve DNS (routing on); false: carry only the phone-link engine.
+    dns_wanted: bool,
 }
 
 impl DataplaneProc {
@@ -43,7 +45,7 @@ impl DataplaneProc {
         } else {
             PathBuf::from(&cfg.dataplane.binary)
         };
-        Self { cfg, binary, child: None, ctl: None, phone_dns: Vec::new(), dns_port: None, link_spec: None, local_names: None, allowed: None }
+        Self { cfg, binary, child: None, ctl: None, phone_dns: Vec::new(), dns_port: None, link_spec: None, local_names: None, allowed: None, dns_wanted: true }
     }
 
     /// DNS sockets on the wildcard address: bindable before Internet Sharing creates 192.168.2.1, so the data plane
@@ -138,6 +140,9 @@ impl DataplaneProc {
             return Err(format!("send fds: {e}"));
         }
         self.child = Some(child);
+        // The broker's loop writes to it: a data plane that stops reading (hung, or compromised) must not be able to
+        // freeze the root broker. A write that cannot finish within a second fails instead (and is logged).
+        let _ = ours.set_write_timeout(Some(std::time::Duration::from_secs(1)));
         self.ctl = Some(ours);
         self.dns_port = None;
         Ok(())
@@ -147,6 +152,24 @@ impl DataplaneProc {
 impl DataPlane for DataplaneProc {
     fn ensure(&mut self, link_fds: &mut LinkFds<'_>) -> DpOutcome {
         let running = self.alive();
+        if !self.dns_wanted {
+            // Routing off, the Mac online through the phone: the engine only, nothing listening on port 53.
+            if running && self.dns_port.is_none() {
+                return DpOutcome { running, dns_port: None, error: None };
+            }
+            self.stop();
+            let fds = match link_fds() {
+                Ok(f) => f,
+                Err(e) => return DpOutcome { running: false, dns_port: None, error: Some(format!("link fds: {e}")) },
+            };
+            if fds.is_empty() {
+                return DpOutcome { running: false, dns_port: None, error: None };
+            }
+            return match self.spawn(None, fds) {
+                Ok(()) => DpOutcome { running: true, dns_port: None, error: None },
+                Err(e) => DpOutcome { running: false, dns_port: None, error: Some(e) },
+            };
+        }
         if running && self.dns_port.is_some() {
             return DpOutcome { running, dns_port: self.dns_port, error: None };
         }
@@ -221,6 +244,10 @@ impl DataPlane for DataplaneProc {
 
     fn set_link_spec(&mut self, spec: Option<platform::PhoneLinkSpec>) {
         self.link_spec = spec;
+    }
+
+    fn set_dns_wanted(&mut self, on: bool) {
+        self.dns_wanted = on;
     }
 
     fn set_allowed(&mut self, nets: Vec<(Ipv4Addr, u8)>) {

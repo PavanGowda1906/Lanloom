@@ -7,11 +7,16 @@ use platform::PlatformEvent;
 pub const STORE_KEYS: [&str; 3] = ["State:/Network/Interface", "State:/Network/Global/IPv4", "State:/Network/Global/DNS"];
 
 /// Regex patterns (SCDynamicStore patterns are POSIX regexes) for per-interface keys we care about: the Internet
-/// Sharing bridge, the phone-link `feth` pair, and the configured wired members (`en11` for `deb`).
-pub fn store_patterns(wired: &[String]) -> Vec<String> {
+/// Sharing bridge, the phone-link `feth` pair, and the configured wired members (`en11` for `deb`); of the Mac's Wi-Fi
+/// only its address and link (its other keys change with every scan).
+pub fn store_patterns(wired: &[String], wifi: &str) -> Vec<String> {
     let mut ifs = vec!["bridge[0-9]+".to_string(), "feth[0-9]+".to_string()];
     ifs.extend(wired.iter().filter(|w| valid_ifname(w)).cloned());
-    vec![format!("State:/Network/Interface/({})/.*", ifs.join("|"))]
+    let mut out = vec![format!("State:/Network/Interface/({})/.*", ifs.join("|"))];
+    if valid_ifname(wifi) {
+        out.push(format!("State:/Network/Interface/{wifi}/(IPv4|Link)"));
+    }
+    out
 }
 
 fn valid_ifname(s: &str) -> bool {
@@ -19,7 +24,7 @@ fn valid_ifname(s: &str) -> bool {
 }
 
 /// One changed dynamic-store key → the event it means (level-triggered: the reconciler re-reads everything).
-pub fn classify_store_key(key: &str, wired: &[String]) -> Option<PlatformEvent> {
+pub fn classify_store_key(key: &str, wired: &[String], wifi: &str) -> Option<PlatformEvent> {
     match key {
         "State:/Network/Global/IPv4" | "State:/Network/Global/DNS" => return Some(PlatformEvent::UpstreamConfigChanged),
         "State:/Network/Interface" => return Some(PlatformEvent::InterfacesChanged),
@@ -31,6 +36,9 @@ pub fn classify_store_key(key: &str, wired: &[String]) -> Option<PlatformEvent> 
         Some(PlatformEvent::PhoneLinkChanged)
     } else if ifname.starts_with("bridge") || wired.iter().any(|w| w == ifname) {
         Some(PlatformEvent::LanTopologyChanged)
+    } else if ifname == wifi && (rest.ends_with("/IPv4") || rest.ends_with("/Link")) {
+        // the Mac joined or lost its Wi-Fi (with the phone as primary, the global keys do not change then)
+        Some(PlatformEvent::UpstreamConfigChanged)
     } else {
         None
     }
@@ -83,6 +91,11 @@ pub fn thermal_serious(level: u64) -> bool {
     level >= 2
 }
 
+/// Trapping and sleeping: macOS itself is about to act.
+pub fn thermal_emergency(level: u64) -> bool {
+    level >= 3
+}
+
 /// Battery percent and AC from IOPS description values (`Current Capacity`, `Max Capacity`, `Power Source State`).
 pub fn battery(current: Option<i64>, max: Option<i64>, state: Option<&str>) -> (Option<u8>, bool) {
     let on_ac = state.is_none_or(|s| s == "AC Power");
@@ -100,19 +113,24 @@ mod tests {
     #[test]
     fn store_keys_map_to_events() {
         let wired = vec!["en11".to_string()];
-        assert_eq!(classify_store_key("State:/Network/Global/IPv4", &wired), Some(PlatformEvent::UpstreamConfigChanged));
-        assert_eq!(classify_store_key("State:/Network/Interface", &wired), Some(PlatformEvent::InterfacesChanged));
-        assert_eq!(classify_store_key("State:/Network/Interface/feth0/Link", &wired), Some(PlatformEvent::PhoneLinkChanged));
-        assert_eq!(classify_store_key("State:/Network/Interface/bridge100/IPv4", &wired), Some(PlatformEvent::LanTopologyChanged));
-        assert_eq!(classify_store_key("State:/Network/Interface/en11/Link", &wired), Some(PlatformEvent::LanTopologyChanged));
-        assert_eq!(classify_store_key("State:/Network/Interface/en0/Link", &wired), None);
-        assert_eq!(classify_store_key("Setup:/Network/Global/IPv4", &wired), None);
+        assert_eq!(classify_store_key("State:/Network/Global/IPv4", &wired, "en0"), Some(PlatformEvent::UpstreamConfigChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface", &wired, "en0"), Some(PlatformEvent::InterfacesChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/feth0/Link", &wired, "en0"), Some(PlatformEvent::PhoneLinkChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/bridge100/IPv4", &wired, "en0"), Some(PlatformEvent::LanTopologyChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/en11/Link", &wired, "en0"), Some(PlatformEvent::LanTopologyChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/en0/Link", &wired, "en0"), Some(PlatformEvent::UpstreamConfigChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/en0/IPv4", &wired, "en0"), Some(PlatformEvent::UpstreamConfigChanged));
+        assert_eq!(classify_store_key("State:/Network/Interface/en0/AirPort", &wired, "en0"), None, "changes with every scan");
+        assert_eq!(classify_store_key("State:/Network/Interface/en5/Link", &wired, "en0"), None);
+        assert_eq!(classify_store_key("Setup:/Network/Global/IPv4", &wired, "en0"), None);
     }
 
     #[test]
-    fn patterns_cover_bridge_feth_and_wired_only() {
-        let p = store_patterns(&["en11".into(), "bad name;".into()]);
-        assert_eq!(p, vec!["State:/Network/Interface/(bridge[0-9]+|feth[0-9]+|en11)/.*".to_string()]);
+    fn patterns_cover_bridge_feth_wired_and_the_wifi_address() {
+        let p = store_patterns(&["en11".into(), "bad name;".into()], "en0");
+        assert_eq!(p[0], "State:/Network/Interface/(bridge[0-9]+|feth[0-9]+|en11)/.*");
+        assert_eq!(p[1..], ["State:/Network/Interface/en0/(IPv4|Link)".to_string()]);
+        assert_eq!(store_patterns(&[], "").len(), 1);
     }
 
     #[test]
@@ -132,6 +150,7 @@ mod tests {
     fn thermal_and_battery() {
         assert!(!thermal_serious(0) && !thermal_serious(1));
         assert!(thermal_serious(2) && thermal_serious(4));
+        assert!(!thermal_emergency(2) && thermal_emergency(3) && thermal_emergency(4));
         assert_eq!(battery(Some(57), Some(100), Some("Battery Power")), (Some(57), false));
         assert_eq!(battery(Some(4100), Some(5000), Some("AC Power")), (Some(82), true));
         assert_eq!(battery(None, None, None), (None, true), "desktop: no battery, on AC");

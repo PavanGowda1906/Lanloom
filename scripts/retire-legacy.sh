@@ -15,6 +15,7 @@
 #      Lanloom cannot connect and hotspot devices have no internet → `launchctl bootout` + `launchctl disable`
 #      (the app and plist are left in place, untouched).
 # Nothing else is touched. Undo: sudo <log dir>/undo.sh
+# Set ASSUME_YES=1 to confirm every prompt without reading stdin (non-interactive runs).
 set -u
 [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0"; exit 1; }
 USER_NAME="${SUDO_USER:-}"
@@ -32,7 +33,12 @@ write_undo() { { printf '#!/bin/bash\n# Undo scripts/retire-legacy.sh run %s (ru
 add_undo() { UNDO_LINES="$1
 $UNDO_LINES"; write_undo; }
 write_undo
-ask() { local a; printf '%s [y/N] ' "$1"; read -r a || a=""; [ "$a" = y ] || [ "$a" = Y ]; }
+# Prompts default to No. Set ASSUME_YES=1 (e.g. for a non-interactive shell that can't type at the prompt) to
+# confirm every change without asking; the prompt text is still printed so the log records what was confirmed.
+ask() {
+  if [ "${ASSUME_YES:-}" = 1 ]; then printf '%s [y/N] yes (ASSUME_YES)\n' "$1" | tee -a "$LOGDIR/run.log"; return 0; fi
+  local a; printf '%s [y/N] ' "$1"; read -r a || a=""; [ "$a" = y ] || [ "$a" = Y ];
+}
 say() { echo "$*" | tee -a "$LOGDIR/run.log"; }
 changed=0
 

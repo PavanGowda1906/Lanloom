@@ -1,229 +1,114 @@
 # Lanloom
 
-Lanloom turns a Mac into a router whose internet comes from an Android phone over **USB tethering**.
+**Turn a Mac into a router.** Lanloom shares a phone's USB-tethered internet, a cable, or the Mac's own Wi-Fi with
+everything around it, over a hotspot or any network port, from one menu-bar app.
 
-- The Mac goes online through the phone's USB tethering, without any driver install on the Mac or app on the phone.
-- macOS **Internet Sharing** (Wi-Fi hotspot and/or Ethernet ports) shares that connection with your other devices.
-- When the phone isn't tethering, it can share the Wi-Fi network the Mac has joined instead (for example to a
-  server on an Ethernet cable).
-- A menu-bar app shows what is going on and gives you the controls: routing on/off, **Internet Sharing** (on/off,
-  where the internet comes from, which ports it is shared to), connected devices (rename, block), live speed and data
-  used, a speed test, hotspot settings, Lid-Closed Mode and notifications.
+![Platform: macOS 13+](https://img.shields.io/badge/macOS-13%2B-black) ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-tested-black) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-> **Status:** v1, macOS only, tested on Apple Silicon. Linux and Windows backends are stubs. Builds published on
-> GitHub Releases are **ad-hoc signed and not notarized** (see [Install](#install)).
+macOS cannot use an Android phone's USB tethering: it has no driver for it. Lanloom brings its own, with nothing to
+install on the phone and no kernel extension on the Mac. It then keeps macOS Internet Sharing pointed at the right
+connection and repairs it when it breaks.
 
----
-
-## How it works
-
-```
-Android phone ══ USB (RNDIS tethering) ══▶ Lanloom phone-link engine ──▶ feth0 (phone's DHCP address)
-                                                                           │
-            the Mac's own traffic ◀── uplink (feth0 becomes the Mac's internet)
-                                                                           │
-   hotspot / Ethernet clients ──▶ bridge100 (Internet Sharing) ──▶ pf NAT on feth0 ──▶ phone ──▶ mobile data
+```mermaid
+flowchart LR
+  P["Android phone<br/>(USB tethering)"] --> L
+  E["Cable to a router"] --> L
+  W["The Mac's Wi-Fi"] --> L
+  L(["Lanloom<br/>on the Mac"]) --> H["Wi-Fi hotspot"]
+  L --> N["Ethernet and USB<br/>network ports"]
+  L --> M["The Mac itself"]
 ```
 
-1. **Phone link.** macOS has no RNDIS driver, so Lanloom carries a small userspace one: it claims only the phone's
-   RNDIS USB interfaces (never adb), creates a virtual Ethernet pair (`feth0`/`feth1`) and moves packets between
-   USB and the pair through BPF. It runs its own DHCP client on that link, and survives USB "blinks" (tethering
-   toggled, cable wiggled, Mac asleep) by holding everything for up to 30 s and re-verifying the gateway in about
-   half a second.
-2. **Uplink.** While routing is on, `feth0` is published as the Mac's primary network service (like a VPN does),
-   so the Mac itself is online through the phone even while its Wi-Fi is acting as a hotspot.
-3. **Sharing.** Internet Sharing provides the hotspot, DHCP and the bridge. Lanloom gives it an upstream
-   placeholder service (`TetherSource`), routes the clients out of the phone link with its own pf anchor
-   (`com.apple/400.lanloom`: NAT, isolation from the phone's subnet, per-device blocking) and serves DNS, including
-   automatic `device-name.lan` names.
-4. **Internet source.** *Automatic* uses the phone while it is tethering and otherwise the Wi-Fi network the Mac
-   has joined (only possible while the Wi-Fi isn't the hotspot); *Phone* or *This Mac's Wi-Fi* force one. The pf
-   anchor NATs out of whichever is in use.
-5. **Reconciler.** A root broker (`lanloomd`) re-reads the real state on every event and converges to what you
-   asked for. Everything it changes on the system is journaled first, undone when you stop routing, and undone
-   again after a crash or reboot.
-6. **Privilege split.** The broker runs as root but parses no network input. DNS and the USB engine run in a
-   separate process as `nobody`. The app talks to the broker over a local socket that checks the app's code
-   signature.
+## What it does
 
-The full design is in [PLAN.md](PLAN.md).
+- **Phone internet over USB**, for the Mac and for the devices it shares to. It survives short USB drops, such as a
+  wiggled cable or tethering switched off and on.
+- **Picks the source by itself:** the phone, else a cable to a router, else the Mac's Wi-Fi. Or choose one.
+- **Shares to every port macOS offers:** the Wi-Fi hotspot, Ethernet adapters, and boards that show up as a USB network
+  port, such as an Arduino UNO Q.
+- **Shows who is connected:** names, live speed and data used. Rename a device, block its internet, or reach it as
+  `its-name.lan`.
+- **Repairs itself** after sleep, a re-plugged phone, or Internet Sharing stopping on its own.
+- **Keeps running with the lid closed** while the hotspot is in use, with limits for battery and heat.
+- **Power-cut backup** (optional): when the power and your router go at once, the Mac shares the phone's internet, and
+  stops again after the power is back.
+- **Cleans up after itself:** what it changes while routing is written down first and undone when you stop, also after
+  a crash.
 
-### What it touches on your Mac
+## Status
 
-- A network service named **TetherSource** (on `lo0`): enabled while routing, **disabled (never deleted)** when
-  stopped.
-- Internet Sharing's bridge (`bridge100`): wired ports you add in Settings join it while routing.
-- pf: only its own anchor `com.apple/400.lanloom`, with a reference-counted enable. The main ruleset and
-  `/etc/pf.conf` are never edited.
-- IP forwarding (restored on stop), a stay-awake assertion while routing, and `pmset disablesleep` only while
-  Lid-Closed Mode is on.
-- Optionally the AirDrop radio (`awdl0`), paused while the hotspot is on (Settings › Hotspot speed, off by
-  default).
+Lanloom is young and has been developed on one Apple Silicon Mac. Expect rough edges on other setups, and please
+[report them](../../issues).
 
----
-
-## Requirements
-
-- A Mac with Apple Silicon running macOS 13 or later (developed on a current macOS release).
-- An Android phone that offers **USB tethering** (RNDIS), and a USB data cable.
-- Admin rights on the Mac (to install the background service once).
-- To build from source: Xcode Command Line Tools (`xcode-select --install`) and Rust (`rustup`, stable).
-
----
+| | State |
+|---|---|
+| macOS 13 or later on Apple Silicon | Works; in daily use on a current macOS |
+| Phone over USB (RNDIS tethering) | Works; tested with few phone models |
+| Sharing to the hotspot, Ethernet adapters, Arduino UNO Q | Works |
+| Sharing to the Thunderbolt Bridge | Offered, not tested yet |
+| Intel Macs | Not tested |
+| iPhone as the USB phone | Not supported by the phone link |
+| Linux, Windows | Not in this version (stubs); see the [roadmap](ROADMAP.md) |
 
 ## Install
 
-### Option A — from source with the guided installer (recommended, tested)
+You need an administrator account, the Xcode Command Line Tools (`xcode-select --install`) and
+[Rust](https://rustup.rs) 1.88 or later.
 
 ```sh
 git clone https://github.com/PavanGowda1906/Lanloom.git
 cd Lanloom
-scripts/install.sh            # run as yourself, not with sudo; it asks for sudo when needed
+scripts/install.sh        # as yourself, not with sudo; it asks for your password when needed
 ```
 
-The installer:
+Then:
 
-1. creates a local self-signed code-signing identity, **Lanloom Local Dev**, once, in a keychain only root can read
-   (`/Library/Application Support/Lanloom/signing`): programs running as you cannot sign with it;
-2. builds the app and both daemons, then signs them with that identity (`sudo codesign`);
-3. pins that certificate in the broker's config, so only programs signed with it can change the router's settings;
-4. installs `/Applications/Lanloom.app` and `/Library/Application Support/Lanloom/config.toml`, owned by root (the
-   service runs as root, so nothing running as you may be able to replace its files);
-5. allows the data plane in the macOS Application Firewall (hotspot clients need its DNS);
-6. registers the background service (approve **Lanloom** in System Settings › General › Login Items when asked;
-   if macOS refuses a self-signed service, it installs a LaunchDaemon instead, with your admin password);
-7. sets the app to launch at login and starts it.
+1. Plug the phone in and turn on **USB tethering** on it (Settings › Hotspot & tethering).
+2. Click Lanloom in the menu bar and switch **Routing** on.
+3. Under **Internet Sharing › To devices using**, tick the ports to share to.
 
-Uninstall with `scripts/install.sh --uninstall` (TetherSource is left disabled, never deleted).
+To change the hotspot's name and password from Lanloom, macOS needs one permission from you:
+[Full Disk Access for the service](docs/install.md#full-disk-access).
 
-### Option B — DMG from GitHub Releases (not yet verified end to end)
+Update with `git pull && scripts/install.sh`. Uninstall with `scripts/install.sh --uninstall`.
 
-Every push to `main` publishes a DMG at **Releases**. Those builds are **ad-hoc signed** (no Apple Developer ID,
-not notarized), so:
+> **About the DMGs on the Releases page:** they are not signed by an identified developer or notarized, and they lack
+> the protections `install.sh` sets up. Any program running as you could control the router, or replace the service that
+> runs as root. Install from source instead; [the details](docs/install.md#the-dmg) explain why.
 
-1. Open the DMG and drag **Lanloom** to Applications.
-2. macOS will refuse to open it the first time. Either right-click › **Open**, or run
-   `xattr -dr com.apple.quarantine /Applications/Lanloom.app`.
-3. Register the background service and approve it in System Settings › General › Login Items:
-   `/Applications/Lanloom.app/Contents/MacOS/Lanloom --daemon register`
+## Is it safe?
 
-Without `install.sh` the broker runs on built-in defaults, where the control socket only checks the app's bundle
-identifier, not a pinned certificate: any program you run as yourself could claim to be Lanloom. The dragged-in app
-is also owned by you, and the service runs as root from inside it, so a program running as you could replace it.
-Option A is the safer install; with Option B at least run `sudo chown -R root:wheel /Applications/Lanloom.app`.
+Lanloom changes network settings and has a service that runs as root, so it is fair to ask.
 
-### First-time setup
+- By default, that service handles no network packets. DNS and the phone link run in a separate process without
+  privileges.
+- Only the app you built yourself may give it orders: `install.sh` checks for it by code signature.
+- Hotspot devices can use the internet but cannot connect to the Mac, unless you allow it.
+- No account, no analytics. Names looked up through its DNS are never logged.
+- It connects out on its own only for DNS and for a once-a-minute check that the phone has internet, both to the DNS
+  servers you choose (by default 1.1.1.1 and 9.9.9.9). The speed test uses Cloudflare
+  and runs only when you start it.
 
-1. On the phone: plug in the cable and turn on **USB tethering** (Settings › Hotspot & tethering).
-2. On the Mac, once: System Settings › General › Sharing › **Internet Sharing** (ⓘ): share your connection from
-   **TetherSource**, and set the Wi-Fi name and password. After that, everything else is in Lanloom's menu.
-3. **Full Disk Access for the service (needed for Hotspot Settings).** macOS protects the Wi-Fi settings file even
-   from root services, so Lanloom can't read or change the hotspot's name, channel or security without it. System
-   Settings › Privacy & Security › **Full Disk Access** › **+** › ⌘⇧G and add
-   `/Library/Application Support/Lanloom/bin/lanloomd` (Option A, LaunchDaemon install) or
-   `/Applications/Lanloom.app/Contents/Resources/bin/lanloomd` (Login Items install), switched on. Then restart it:
-   `sudo launchctl kickstart -k system/dev.lanloom.broker`. Updates keep the permission (same signing certificate).
-   The installer says when it created a new certificate (first install, or the first after the move to the
-   root-only keychain): then switch the entry off and on (or remove and re-add it) once.
-4. Open Lanloom from the menu bar and switch **Routing** on.
+[What it changes on your Mac](docs/how-it-works.md#what-it-changes-on-your-mac) lists everything. To report a security
+problem, see [SECURITY.md](SECURITY.md).
 
-### Using it
+## Documentation
 
-- **Internet Sharing** menu: the switch turns sharing on/off; **Share from** picks Automatic, Phone or This Mac's
-  Wi-Fi; **To devices using** ticks the ports to share to (untick Wi-Fi to turn the hotspot off and keep sharing
-  over Ethernet). Each change restarts Internet Sharing once (10–30 s); the menu shows "turning on/off…" until it
-  is done.
-- **Devices on Hotspot**: who is connected (Wi-Fi and wired, including fixed-address devices), rename or block
-  their internet.
-- **Hotspot Settings…**: name, password, channel (2.4 GHz 1–11, 5 GHz 36–48 and 149–161) and security.
-- **Settings…**: phone choice, DNS, wired ports with their own network, local `.lan` names, AirDrop pause,
-  Lid-Closed Mode cutoff, daily data warning.
-
----
-
-## Build
-
-```sh
-scripts/make-app.sh                    # → build/Lanloom.app (ad-hoc signed)
-SIGN_ID="My Identity" scripts/make-app.sh          # signed with an identity from your keychain (development)
-LANLOOM_VERSION=2026.12.9 scripts/make-app.sh      # set the app version (default: today)
-```
-
-`make-app.sh` builds the SwiftUI app with SwiftPM and the two Rust daemons with Cargo (release), assembles the
-bundle (`Contents/MacOS/Lanloom`, `Contents/Resources/bin/lanloomd` and `lanloom-dataplane`, the embedded
-LaunchDaemon plists) and signs it.
-
-Checks:
-
-```sh
-cargo test --workspace
-scripts/clippy.sh
-```
-
-### Try it without installing
-
-```sh
-scripts/make-app.sh
-sudo scripts/router.sh
-```
-
-`router.sh` runs the broker, data plane and app in the foreground with a temporary config, prints a status line
-whenever something changes, and on Ctrl+C stops everything and verifies the Mac is exactly as before (no leftover
-interfaces, pf rules, routes, TetherSource state, forwarding, sleep setting or AirDrop radio state). Logs go to
-`../logs` next to the repository, or to `$LANLOOM_LOG_ROOT`.
-
-### Your own settings
-
-Put machine-specific values (for example `phone.never_use`: USB serials of other phones or boards that Lanloom
-must never open) in `deploy/config.local.toml`. It is ignored by git, and `install.sh` / `router.sh` use it instead
-of `deploy/config.example.toml` when it exists. Everything else is set from the app's Settings window.
-
-### Releases
-
-`.github/workflows/release.yml` runs on every push to `main` (Markdown-only changes are skipped): it runs the
-tests, builds the app with a date-based version (the app shows `YYYY.M.D`, build number = run number), packs
-`Lanloom-YYYY.MM.DD-<run>.dmg` and publishes it as a GitHub Release tagged `vYYYY.MM.DD-<run>`.
-
----
-
-## Tips
-
-- **Slow hotspot on 2.4 GHz?** The Mac's Wi-Fi and Bluetooth share one chip. Bluetooth audio (earbuds) and other
-  Bluetooth devices take a large share of the 2.4 GHz radio away from the hotspot. Use 5 GHz for devices that
-  support it, wired or USB-receiver peripherals, or pause AirDrop in Settings.
-- **Channels:** 1, 6 and 11 are the non-overlapping 2.4 GHz channels. 5 GHz channels 36–48 and 149–161 also work
-  with Internet Sharing.
-- **"Phone has no internet":** if the link is up but nothing loads, check that the phone itself has mobile data,
-  and toggle USB tethering off and on.
-- **"Waiting for the phone" with tethering on:** the phone may be on `phone.never_use` in your config (it is never
-  opened then), or another phone is tethering too (pick one in Settings › Phone).
-- **A hotspot device can't reach this Mac** (File Sharing, Screen Sharing, AirPlay to the Mac): by default hotspot
-  devices get the internet, DNS and `.lan` names only. Devices on wired ports (e.g. a server) can always reach the
-  Mac. To let hotspot devices in too: Settings › Privacy › **Hotspot devices may connect to this Mac**.
-- **"The phone is in use by …":** another program on the Mac (for example AndroidTether, or another tethering
-  helper) holds the phone's USB tethering. Only one program can drive the phone; while the other one has it,
-  hotspot devices have no internet. Quit it, or disable it for good with `sudo scripts/retire-legacy.sh` (asks
-  before each change and writes an undo script). Lanloom connects on its own a few seconds after it lets go.
-- **Hotspot Settings… greyed out:** the service has no Full Disk Access (see First-time setup, step 3).
-- **Ethernet speed:** a 100 Mbit/s USB Ethernet adapter caps a wired device near 94 Mbit/s; use a gigabit adapter
-  to get the phone's full speed.
-
-## Repository layout
-
-| Path | What |
+| | |
 |---|---|
-| `crates/platform` | the OS boundary (`PlatformBackend` trait) |
-| `crates/router-core` | config, settings, reconciler, supervisor, IPC schema, devices, usage, notifications |
-| `crates/backend-macos` | macOS implementation, including the userspace RNDIS phone link |
-| `crates/net-services` | DNS forwarder and local `.lan` zone |
-| `crates/lanloomd` | root broker |
-| `crates/lanloom-dataplane` | unprivileged data plane |
-| `crates/backend-fake`, `-linux`, `-windows` | test backend and stubs |
-| `macos/Lanloom` | SwiftUI menu-bar app |
-| `scripts` | build, install, live test and diagnostics |
-| `deploy` | example config and daemon plists |
+| [Install](docs/install.md) | the installer step by step, first set-up, updating, removing |
+| [Using Lanloom](docs/guide.md) | the menu, settings, power-cut backup, lid closed |
+| [Troubleshooting](docs/troubleshooting.md) | what the messages mean, slow hotspots, reporting a problem |
+| [How it works](docs/how-it-works.md) | the parts, and what is changed on your Mac |
+| [Development](docs/development.md) | building, testing, releases, repository layout |
+| [Design reference](PLAN.md) | the full design, cited by comments in the code |
+| [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) | what is planned, what changed |
+
+## Contributing
+
+Bug reports from other Macs and phones help most right now. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Design credits for the RNDIS phone link are in
-[crates/backend-macos/NOTICE.md](crates/backend-macos/NOTICE.md).
+MIT, see [LICENSE](LICENSE). The phone link builds on the design of TetherKitNext, TetherKit and androidtether; credits
+and licences are in [NOTICE.md](crates/backend-macos/NOTICE.md).

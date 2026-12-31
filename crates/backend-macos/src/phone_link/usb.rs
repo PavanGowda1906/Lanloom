@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures_core::Stream;
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Interrupt, Out, Recipient};
-use nusb::{Endpoint, Interface, MaybeFuture};
+use nusb::{Endpoint, Interface};
 
 use super::control::{ControlChannel, HOST_MAX_TRANSFER};
 use super::discover::{self, Skip};
@@ -268,6 +268,7 @@ impl DeviceSource for NusbSource {
                 self.retry_at = None;
             }
             let mut presence = Presence::Absent;
+            let mut activated = false;
             if let Ok(list) = nusb::list_devices().await {
                 for info in list {
                     let ifs: Vec<(u8, u8, u8, u8)> = info
@@ -311,10 +312,18 @@ impl DeviceSource for NusbSource {
                         }
                         Err(Skip::NoRndis) if info.serial_number() == Some(self.serial.as_str()) => {
                             presence = Presence::TetheringOff;
+                            // replugged, and macOS left it unconfigured: tethering may well be on
+                            if discover::needs_activation(&info) {
+                                activated = tokio::task::spawn_blocking(move || discover::activate(&info)).await.unwrap_or(false);
+                            }
                         }
                         Err(_) => {}
                     }
                 }
+            }
+            if activated {
+                tokio::time::sleep(Duration::from_millis(100)).await; // its interfaces register just after
+                continue;
             }
             let kind = match &presence {
                 Presence::InUse(_) => Some(RETRY_BUSY),
@@ -362,11 +371,6 @@ pub async fn probe_claim(serial: &str) -> Result<String, String> {
         }
     }
     Err(format!("no RNDIS candidate with serial {serial} (is USB tethering on?)"))
-}
-
-/// Blocking helper for probes.
-pub fn block_list() -> Result<Vec<nusb::DeviceInfo>, String> {
-    nusb::list_devices().wait().map(|l| l.collect()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

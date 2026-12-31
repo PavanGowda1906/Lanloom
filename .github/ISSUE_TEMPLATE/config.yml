@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/PavanGowda1906/Lanloom/security/policy
+    about: Please do not post security problems as public issues.

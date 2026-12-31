@@ -219,9 +219,24 @@ token) → phone link (release USB, destroy only our `feth` pair) → forwarding
 mode → wired ports → TetherSource **disabled, never deleted** → AirDrop radio given back.
 
 **Internet source** (`phone.uplink_source`): `auto` uses the phone while it is `Up` or `Holding` (a blink never
-flips to Wi-Fi), otherwise the Mac's Wi-Fi when it has a client address that does not overlap a LAN subnet;
-`phone` / `wifi` force one (`NoWifiUplink` when Wi-Fi is forced but absent). With Wi-Fi in use there is no uplink
-override, the anchor NATs out of the Wi-Fi interface (with `rtable` to it) and phone faults are not shown.
+flips to another source), then an Ethernet port with a router behind it, then the Mac's Wi-Fi when it has a client
+address that does not overlap a LAN subnet; `phone` / `ethernet` / `wifi` force one (`NoEthernetUplink` / `NoWifiUplink`
+when the forced one is absent). With Ethernet or Wi-Fi in use there is no uplink override, the anchor NATs out of that
+interface (with `rtable` to it) and phone faults are not shown. A port with a router behind it is never a LAN port.
+
+**Routing off** (`phone.keep_mac_online`, on by default): only sharing stops; the phone link and the uplink stay, with a
+guard-only rule set in the anchor, so the Mac keeps its internet.
+
+**Hotspot only with internet** (`phone.stop_without_source`, off by default; `router-core/src/follow.rs`): with Routing on,
+the hotspot stops 60 s after phone and cable are gone and starts again when one is there.
+
+**Power-cut backup** (`power.power_cut_backup`, off by default; `router-core/src/backup.rs`): with Routing off, losing the
+power and the router's Wi-Fi within 3 minutes of each other counts as a power cut. Routing then runs while the phone is
+there, and stops when the power has been back for 3 minutes.
+
+**Staying awake** (`router-core/src/lid.rs`): only while something is shared. On power without limit; on battery above the
+cutoff and while a device used the hotspot within `power.idle_sleep_minutes`. Never when too hot. With `power.auto_lid`
+the same rule holds with the lid closed.
 
 **Internet Sharing control:** `SetSharing { enabled, ports }` writes `NAT.SharingDevices` / `NAT.Enabled` and
 restarts sharing once, in a background task so status keeps flowing (`sharing_applying`, then `sharing_error`).
@@ -329,7 +344,9 @@ are summarised where they matter in this document.
 - AirDrop radio pausing while the hotspot is on: opt-in setting (it also stops Handoff, Universal Control and
   Sidecar).
 - Internet Sharing is controlled from the menu (on/off, "To devices using"); the internet source is automatic
-  (phone, else the Mac's Wi-Fi) or forced.
+  (phone, else a cable to a router, else the Mac's Wi-Fi) or forced.
+- "To devices using" offers every port macOS offers; one is refused only for what is behind it (a router or a tethering
+  phone), never for its name.
 - A device's IP is the one it uses now: a left-over DHCP lease loses to a different live ARP entry.
 - The broker needs Full Disk Access to read/write the hotspot's Wi-Fi settings (macOS returns EPERM to root
   otherwise).
