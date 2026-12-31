@@ -1,0 +1,49 @@
+# Checks for every pull request and for main. Nothing is published here (that is release.yml, started by hand).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version && swift --version
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Scripts
+        run: for s in scripts/*.sh; do bash -n "$s" || exit 1; done
+
+      - name: Test
+        run: |
+          cargo test --workspace --locked
+          scripts/clippy.sh
+          swift test --package-path macos/Lanloom
+
+      - name: Build app
+        run: scripts/make-app.sh

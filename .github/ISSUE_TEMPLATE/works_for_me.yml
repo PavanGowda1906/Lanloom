@@ -1,0 +1,21 @@
+name: It works on my Mac
+description: Tell us which Mac and phone work (or partly work)
+labels: [compatibility]
+body:
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+  - type: textarea
+    id: works
+    attributes:
+      label: What did you try, and what worked?
+      placeholder: Phone over USB to the hotspot worked; sleep and wake worked; the UNO Q was not tried
+    validations:
+      required: true
